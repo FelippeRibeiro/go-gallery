@@ -14,6 +14,7 @@ import {
   DialogDescription,
 } from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
+import { apiError } from '@/lib/format'
 
 interface Props {
   albumId: number
@@ -35,6 +36,7 @@ export default function InvitesManager({ albumId, open, onOpenChange }: Props) {
   const [fotografos, setFotografos] = useState<Colaborador[]>([])
   const [clientes, setClientes] = useState<Cliente[]>([])
   const [loading, setLoading] = useState(false)
+  const [emailConfigurado, setEmailConfigurado] = useState(true)
   const [fotografoEmail, setFotografoEmail] = useState('')
   const [invitingPhotographer, setInvitingPhotographer] = useState(false)
 
@@ -45,6 +47,7 @@ export default function InvitesManager({ albumId, open, onOpenChange }: Props) {
         setConvites(res.convites ?? [])
         setFotografos(res.fotografos ?? [])
         setClientes(res.clientes ?? [])
+        setEmailConfigurado(res.email_configurado)
       })
       .catch(() => toast.error('Erro ao carregar participantes'))
       .finally(() => setLoading(false))
@@ -59,18 +62,18 @@ export default function InvitesManager({ albumId, open, onOpenChange }: Props) {
       await revokeInvite(albumId, c.ID)
       setConvites((prev) => prev.filter((x) => x.ID !== c.ID))
       toast.success(`Convite de ${c.Email} revogado`)
-    } catch (err: unknown) {
-      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error ?? 'Erro ao revogar convite'
-      toast.error(msg)
+    } catch (err) {
+      toast.error(apiError(err, 'Erro ao revogar convite'))
     }
   }
 
   const handleResend = async (c: Convite) => {
     try {
-      await resendInvite(albumId, c.ID)
-      toast.success(`Email reenviado para ${c.Email}`)
-    } catch {
-      toast.error('Erro ao reenviar convite')
+      const { expires_at } = await resendInvite(albumId, c.ID)
+      setConvites((prev) => prev.map((x) => (x.ID === c.ID ? { ...x, ExpiresAt: expires_at } : x)))
+      toast.success(`E-mail reenviado para ${c.Email}`)
+    } catch (err) {
+      toast.error(apiError(err, 'Erro ao reenviar convite'))
     }
   }
 
@@ -79,8 +82,8 @@ export default function InvitesManager({ albumId, open, onOpenChange }: Props) {
       await removeClient(albumId, c.ID)
       setClientes((prev) => prev.filter((x) => x.ID !== c.ID))
       toast.success(`${c.Nome} removido do álbum`)
-    } catch {
-      toast.error('Erro ao remover cliente')
+    } catch (err) {
+      toast.error(apiError(err, 'Erro ao remover cliente'))
     }
   }
 
@@ -89,13 +92,12 @@ export default function InvitesManager({ albumId, open, onOpenChange }: Props) {
     if (!fotografoEmail) return
     setInvitingPhotographer(true)
     try {
-      const fa = await invitePhotographer(albumId, fotografoEmail) as Colaborador
+      const fa = await invitePhotographer(albumId, fotografoEmail)
       setFotografos((prev) => [...prev, fa])
       setFotografoEmail('')
-      toast.success(`Fotógrafo ${fa.Email ?? fotografoEmail} adicionado ao álbum!`)
-    } catch (err: unknown) {
-      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error ?? 'Erro ao convidar fotógrafo'
-      toast.error(msg)
+      toast.success(`Fotógrafo ${fa.Nome} adicionado ao álbum!`)
+    } catch (err) {
+      toast.error(apiError(err, 'Erro ao convidar fotógrafo'))
     } finally {
       setInvitingPhotographer(false)
     }
@@ -106,8 +108,8 @@ export default function InvitesManager({ albumId, open, onOpenChange }: Props) {
       await removePhotographer(albumId, fa.ID)
       setFotografos((prev) => prev.filter((x) => x.ID !== fa.ID))
       toast.success(`${fa.Nome} removido do álbum`)
-    } catch {
-      toast.error('Erro ao remover fotógrafo')
+    } catch (err) {
+      toast.error(apiError(err, 'Erro ao remover fotógrafo'))
     }
   }
 
@@ -188,6 +190,7 @@ export default function InvitesManager({ albumId, open, onOpenChange }: Props) {
                           variant="ghost"
                           className="h-7 w-7 text-destructive hover:text-destructive shrink-0"
                           onClick={() => handleRemoveClient(c)}
+                          aria-label={`Remover ${c.Nome}`}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </Button>
@@ -218,7 +221,9 @@ export default function InvitesManager({ albumId, open, onOpenChange }: Props) {
                             variant="ghost"
                             className="h-7 w-7 text-muted-foreground hover:text-foreground"
                             onClick={() => handleResend(c)}
-                            title="Reenviar email"
+                            disabled={!emailConfigurado}
+                            aria-label={`Reenviar convite para ${c.Email}`}
+                            title={emailConfigurado ? 'Reenviar e-mail' : 'O envio de e-mails não está configurado'}
                           >
                             <RefreshCw className="h-3.5 w-3.5" />
                           </Button>
@@ -227,6 +232,7 @@ export default function InvitesManager({ albumId, open, onOpenChange }: Props) {
                             variant="ghost"
                             className="h-7 w-7 text-destructive hover:text-destructive"
                             onClick={() => handleRevoke(c)}
+                            aria-label={`Revogar convite de ${c.Email}`}
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </Button>
@@ -283,6 +289,7 @@ export default function InvitesManager({ albumId, open, onOpenChange }: Props) {
                             variant="ghost"
                             className="h-7 w-7 text-destructive hover:text-destructive shrink-0"
                             onClick={() => handleRemovePhotographer(fa)}
+                            aria-label={`Remover ${fa.Nome}`}
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </Button>

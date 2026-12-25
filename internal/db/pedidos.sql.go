@@ -11,12 +11,127 @@ import (
 	"time"
 )
 
+const albunsMaisVendidos = `-- name: AlbunsMaisVendidos :many
+SELECT v.id_album, v.album_titulo::text AS album_titulo,
+       SUM(v.valor_total - v.valor_estornado)::numeric(12,2)::text AS total,
+       COUNT(*) AS pedidos
+FROM vendas_financeiro v
+WHERE v.id_fotografo = $1
+  AND v.status = 'pago'
+  AND v.data_ref >= COALESCE(NULLIF($2::text, '')::date, '-infinity'::date)
+  AND v.data_ref <= COALESCE(NULLIF($3::text, '')::date, 'infinity'::date)
+GROUP BY v.id_album, v.album_titulo
+HAVING SUM(v.valor_total - v.valor_estornado) > 0
+ORDER BY SUM(v.valor_total - v.valor_estornado) DESC, v.id_album
+LIMIT 5
+`
+
+type AlbunsMaisVendidosParams struct {
+	IDFotografo int64
+	De          string
+	Ate         string
+}
+
+type AlbunsMaisVendidosRow struct {
+	IDAlbum     int64
+	AlbumTitulo string
+	Total       string
+	Pedidos     int64
+}
+
+func (q *Queries) AlbunsMaisVendidos(ctx context.Context, arg AlbunsMaisVendidosParams) ([]AlbunsMaisVendidosRow, error) {
+	rows, err := q.db.QueryContext(ctx, albunsMaisVendidos, arg.IDFotografo, arg.De, arg.Ate)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AlbunsMaisVendidosRow
+	for rows.Next() {
+		var i AlbunsMaisVendidosRow
+		if err := rows.Scan(
+			&i.IDAlbum,
+			&i.AlbumTitulo,
+			&i.Total,
+			&i.Pedidos,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const concluirPedidoGratuito = `-- name: ConcluirPedidoGratuito :execrows
+UPDATE pedidos SET status = 'pago', pago_em = NOW()
+WHERE id = $1 AND valor_total = 0 AND status IN ('pendente', 'falhou')
+`
+
+// Conclui um pedido gratuito. A condição no UPDATE garante uma única transição.
+func (q *Queries) ConcluirPedidoGratuito(ctx context.Context, id int64) (int64, error) {
+	result, err := q.db.ExecContext(ctx, concluirPedidoGratuito, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const contarVendas = `-- name: ContarVendas :one
+SELECT COUNT(*) FROM vendas_financeiro v
+WHERE v.id_fotografo = $1
+  AND v.data_ref >= COALESCE(NULLIF($2::text, '')::date, '-infinity'::date)
+  AND v.data_ref <= COALESCE(NULLIF($3::text, '')::date, 'infinity'::date)
+  AND ($4::text = '' OR v.status = $4::text)
+`
+
+type ContarVendasParams struct {
+	IDFotografo int64
+	De          string
+	Ate         string
+	Status      string
+}
+
+func (q *Queries) ContarVendas(ctx context.Context, arg ContarVendasParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, contarVendas,
+		arg.IDFotografo,
+		arg.De,
+		arg.Ate,
+		arg.Status,
+	)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const encerrarTentativaPixTerminada = `-- name: EncerrarTentativaPixTerminada :exec
+UPDATE pedidos p SET pix_expira_em = NULL
+WHERE p.id = $1 AND EXISTS (
+  SELECT 1 FROM pagamentos pg
+  WHERE pg.id_pedido = p.id AND pg.metodo = 'pix'
+    AND pg.status NOT IN ('pending', 'in_process', 'authorized')
+    AND date_trunc('second', pg.expira_em) = date_trunc('second', p.pix_expira_em)
+)
+`
+
+// Encerra a tentativa cujo PIX já terminou (cancelado, recusado...): a próxima
+// precisa de outra chave de idempotência.
+func (q *Queries) EncerrarTentativaPixTerminada(ctx context.Context, id int64) error {
+	_, err := q.db.ExecContext(ctx, encerrarTentativaPixTerminada, id)
+	return err
+}
+
 const listarFotosPedido = `-- name: ListarFotosPedido :many
 SELECT pf.id, pf.id_pedido, pf.id_fotografia, pf.valor_unitario,
        f.url_alta, f.url_baixa
 FROM pedidos_fotos pf
 INNER JOIN fotografias f ON f.id = pf.id_fotografia
 WHERE pf.id_pedido = $1
+ORDER BY f.ordem, f.id
 `
 
 type ListarFotosPedidoRow struct {
@@ -58,31 +173,36 @@ func (q *Queries) ListarFotosPedido(ctx context.Context, idPedido int64) ([]List
 	return items, nil
 }
 
-const listarPedidosPorCliente = `-- name: ListarPedidosPorCliente :many
-SELECT id, id_cliente, id_album, status, valor_total, criado_em, mp_preference_id, mp_payment_id, referencia FROM pedidos
-WHERE id_cliente = $1
-ORDER BY criado_em DESC
+const listarPagamentosPedido = `-- name: ListarPagamentosPedido :many
+SELECT id, id_pedido, mp_payment_id, metodo, tipo, status, status_detalhe, valor_bruto, valor_taxa, valor_liquido, valor_estornado, criado_em, aprovado_em, estornado_em, expira_em, atualizado_em FROM pagamentos WHERE id_pedido = $1 ORDER BY criado_em, id
 `
 
-func (q *Queries) ListarPedidosPorCliente(ctx context.Context, idCliente int64) ([]Pedido, error) {
-	rows, err := q.db.QueryContext(ctx, listarPedidosPorCliente, idCliente)
+func (q *Queries) ListarPagamentosPedido(ctx context.Context, idPedido int64) ([]Pagamento, error) {
+	rows, err := q.db.QueryContext(ctx, listarPagamentosPedido, idPedido)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []Pedido
+	var items []Pagamento
 	for rows.Next() {
-		var i Pedido
+		var i Pagamento
 		if err := rows.Scan(
 			&i.ID,
-			&i.IDCliente,
-			&i.IDAlbum,
-			&i.Status,
-			&i.ValorTotal,
-			&i.CriadoEm,
-			&i.MpPreferenceID,
+			&i.IDPedido,
 			&i.MpPaymentID,
-			&i.Referencia,
+			&i.Metodo,
+			&i.Tipo,
+			&i.Status,
+			&i.StatusDetalhe,
+			&i.ValorBruto,
+			&i.ValorTaxa,
+			&i.ValorLiquido,
+			&i.ValorEstornado,
+			&i.CriadoEm,
+			&i.AprovadoEm,
+			&i.EstornadoEm,
+			&i.ExpiraEm,
+			&i.AtualizadoEm,
 		); err != nil {
 			return nil, err
 		}
@@ -152,42 +272,71 @@ func (q *Queries) ListarPedidosResumoPorCliente(ctx context.Context, idCliente i
 	return items, nil
 }
 
-const listarVendasPorFotografo = `-- name: ListarVendasPorFotografo :many
-SELECT p.id, p.id_cliente, p.id_album, p.status, p.valor_total, p.criado_em,
-       a.titulo AS album_titulo, a.capa_url,
-       u.nome AS cliente_nome, u.email AS cliente_email,
-       (SELECT COUNT(*) FROM pedidos_fotos pf WHERE pf.id_pedido = p.id) AS total_fotos
-FROM pedidos p
-INNER JOIN albuns a ON a.id = p.id_album
-INNER JOIN usuarios u ON u.id = p.id_cliente
-WHERE a.id_fotografo = $1
-ORDER BY p.criado_em DESC
+const listarVendas = `-- name: ListarVendas :many
+
+SELECT v.id, v.id_cliente, v.id_album, v.status, v.valor_total, v.criado_em, v.pago_em,
+       v.album_titulo, v.capa_url, v.cliente_nome, v.cliente_email, v.metodo,
+       COALESCE(v.valor_taxa::numeric(12,2)::text, '')::text AS valor_taxa,
+       -- O que sobrou da venda, como no resumo: já sem os estornos.
+       CASE WHEN v.status = 'estornado' THEN '0.00'
+            ELSE COALESCE((v.valor_liquido - v.valor_estornado)::numeric(12,2)::text, '') END::text AS valor_liquido,
+       v.valor_estornado::numeric(12,2)::text AS valor_estornado,
+       (SELECT COUNT(*) FROM pedidos_fotos pf WHERE pf.id_pedido = v.id) AS total_fotos
+FROM vendas_financeiro v
+WHERE v.id_fotografo = $1
+  AND v.data_ref >= COALESCE(NULLIF($2::text, '')::date, '-infinity'::date)
+  AND v.data_ref <= COALESCE(NULLIF($3::text, '')::date, 'infinity'::date)
+  AND ($4::text = '' OR v.status = $4::text)
+ORDER BY v.criado_em DESC, v.id DESC
+LIMIT $6::bigint OFFSET $5::bigint
 `
 
-type ListarVendasPorFotografoRow struct {
-	ID           int64
-	IDCliente    int64
-	IDAlbum      int64
+type ListarVendasParams struct {
+	IDFotografo  int64
+	De           string
+	Ate          string
 	Status       string
-	ValorTotal   string
-	CriadoEm     time.Time
-	AlbumTitulo  string
-	CapaUrl      sql.NullString
-	ClienteNome  string
-	ClienteEmail string
-	TotalFotos   int64
+	Deslocamento int64
+	Limite       int64
 }
 
-// Vendas: pedidos feitos nos álbuns de um fotógrafo (visão do dono).
-func (q *Queries) ListarVendasPorFotografo(ctx context.Context, idFotografo int64) ([]ListarVendasPorFotografoRow, error) {
-	rows, err := q.db.QueryContext(ctx, listarVendasPorFotografo, idFotografo)
+type ListarVendasRow struct {
+	ID             int64
+	IDCliente      int64
+	IDAlbum        int64
+	Status         string
+	ValorTotal     string
+	CriadoEm       time.Time
+	PagoEm         sql.NullTime
+	AlbumTitulo    string
+	CapaUrl        sql.NullString
+	ClienteNome    string
+	ClienteEmail   string
+	Metodo         string
+	ValorTaxa      string
+	ValorLiquido   string
+	ValorEstornado string
+	TotalFotos     int64
+}
+
+// ─── Vendas (visão do fotógrafo dono do álbum) ───────────────────────────────
+// Filtros vazios (”) não restringem. As somas são feitas em NUMERIC no banco.
+func (q *Queries) ListarVendas(ctx context.Context, arg ListarVendasParams) ([]ListarVendasRow, error) {
+	rows, err := q.db.QueryContext(ctx, listarVendas,
+		arg.IDFotografo,
+		arg.De,
+		arg.Ate,
+		arg.Status,
+		arg.Deslocamento,
+		arg.Limite,
+	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []ListarVendasPorFotografoRow
+	var items []ListarVendasRow
 	for rows.Next() {
-		var i ListarVendasPorFotografoRow
+		var i ListarVendasRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.IDCliente,
@@ -195,10 +344,15 @@ func (q *Queries) ListarVendasPorFotografo(ctx context.Context, idFotografo int6
 			&i.Status,
 			&i.ValorTotal,
 			&i.CriadoEm,
+			&i.PagoEm,
 			&i.AlbumTitulo,
 			&i.CapaUrl,
 			&i.ClienteNome,
 			&i.ClienteEmail,
+			&i.Metodo,
+			&i.ValorTaxa,
+			&i.ValorLiquido,
+			&i.ValorEstornado,
 			&i.TotalFotos,
 		); err != nil {
 			return nil, err
@@ -214,8 +368,64 @@ func (q *Queries) ListarVendasPorFotografo(ctx context.Context, idFotografo int6
 	return items, nil
 }
 
+const obterAlbumParaPedido = `-- name: ObterAlbumParaPedido :one
+SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto FROM albuns WHERE id = $1 AND ativo = TRUE FOR SHARE
+`
+
+// FOR SHARE: o preço e a forma de venda não mudam enquanto o pedido é criado.
+func (q *Queries) ObterAlbumParaPedido(ctx context.Context, id int64) (Albun, error) {
+	row := q.db.QueryRowContext(ctx, obterAlbumParaPedido, id)
+	var i Albun
+	err := row.Scan(
+		&i.ID,
+		&i.Titulo,
+		&i.Descricao,
+		&i.DataEvento,
+		&i.CriadoEm,
+		&i.Ativo,
+		&i.IDFotografo,
+		&i.Lote,
+		&i.ValorAlbum,
+		&i.ValorUnitarioFotografia,
+		&i.Publico,
+		&i.CapaUrl,
+		&i.BuscaFacial,
+		&i.PrivadoRosto,
+	)
+	return i, err
+}
+
+const obterPedidoParaAtualizar = `-- name: ObterPedidoParaAtualizar :one
+SELECT id, id_cliente, id_album, status, valor_total, criado_em, mp_preference_id, mp_payment_id, referencia, pago_em, pix_tentativa, pix_expira_em, mp_preference_expira_em, recebedor_definido, id_conta_mp, taxa_plataforma FROM pedidos WHERE id = $1 FOR UPDATE
+`
+
+// Trava a linha do pedido: toda mudança de status acontece sob esta trava.
+func (q *Queries) ObterPedidoParaAtualizar(ctx context.Context, id int64) (Pedido, error) {
+	row := q.db.QueryRowContext(ctx, obterPedidoParaAtualizar, id)
+	var i Pedido
+	err := row.Scan(
+		&i.ID,
+		&i.IDCliente,
+		&i.IDAlbum,
+		&i.Status,
+		&i.ValorTotal,
+		&i.CriadoEm,
+		&i.MpPreferenceID,
+		&i.MpPaymentID,
+		&i.Referencia,
+		&i.PagoEm,
+		&i.PixTentativa,
+		&i.PixExpiraEm,
+		&i.MpPreferenceExpiraEm,
+		&i.RecebedorDefinido,
+		&i.IDContaMp,
+		&i.TaxaPlataforma,
+	)
+	return i, err
+}
+
 const obterPedidoPorID = `-- name: ObterPedidoPorID :one
-SELECT id, id_cliente, id_album, status, valor_total, criado_em, mp_preference_id, mp_payment_id, referencia FROM pedidos WHERE id = $1
+SELECT id, id_cliente, id_album, status, valor_total, criado_em, mp_preference_id, mp_payment_id, referencia, pago_em, pix_tentativa, pix_expira_em, mp_preference_expira_em, recebedor_definido, id_conta_mp, taxa_plataforma FROM pedidos WHERE id = $1
 `
 
 func (q *Queries) ObterPedidoPorID(ctx context.Context, id int64) (Pedido, error) {
@@ -231,12 +441,19 @@ func (q *Queries) ObterPedidoPorID(ctx context.Context, id int64) (Pedido, error
 		&i.MpPreferenceID,
 		&i.MpPaymentID,
 		&i.Referencia,
+		&i.PagoEm,
+		&i.PixTentativa,
+		&i.PixExpiraEm,
+		&i.MpPreferenceExpiraEm,
+		&i.RecebedorDefinido,
+		&i.IDContaMp,
+		&i.TaxaPlataforma,
 	)
 	return i, err
 }
 
 const obterPedidoPorReferencia = `-- name: ObterPedidoPorReferencia :one
-SELECT id, id_cliente, id_album, status, valor_total, criado_em, mp_preference_id, mp_payment_id, referencia FROM pedidos WHERE referencia = $1
+SELECT id, id_cliente, id_album, status, valor_total, criado_em, mp_preference_id, mp_payment_id, referencia, pago_em, pix_tentativa, pix_expira_em, mp_preference_expira_em, recebedor_definido, id_conta_mp, taxa_plataforma FROM pedidos WHERE referencia = $1
 `
 
 func (q *Queries) ObterPedidoPorReferencia(ctx context.Context, referencia sql.NullString) (Pedido, error) {
@@ -252,52 +469,437 @@ func (q *Queries) ObterPedidoPorReferencia(ctx context.Context, referencia sql.N
 		&i.MpPreferenceID,
 		&i.MpPaymentID,
 		&i.Referencia,
+		&i.PagoEm,
+		&i.PixTentativa,
+		&i.PixExpiraEm,
+		&i.MpPreferenceExpiraEm,
+		&i.RecebedorDefinido,
+		&i.IDContaMp,
+		&i.TaxaPlataforma,
 	)
 	return i, err
 }
 
-const resumoVendasFotografo = `-- name: ResumoVendasFotografo :one
-SELECT
-    COALESCE(SUM(p.valor_total) FILTER (WHERE p.status = 'pago'), 0)::numeric(12,2)::text AS total_recebido,
-    COUNT(*) FILTER (WHERE p.status = 'pago') AS pedidos_pagos,
-    COALESCE(SUM(p.valor_total) FILTER (WHERE p.status = 'pendente'), 0)::numeric(12,2)::text AS total_pendente,
-    COUNT(*) FILTER (WHERE p.status = 'pendente') AS pedidos_pendentes
-FROM pedidos p
+const pagamentosDuplicados = `-- name: PagamentosDuplicados :one
+SELECT COUNT(*) AS quantidade,
+       COALESCE(SUM(pg.valor_bruto - pg.valor_estornado), 0)::numeric(12,2)::text AS total
+FROM pagamentos pg
+INNER JOIN pedidos p ON p.id = pg.id_pedido
 INNER JOIN albuns a ON a.id = p.id_album
 WHERE a.id_fotografo = $1
+  AND pg.status = 'approved'
+  AND p.status = 'pago'
+  AND pg.mp_payment_id IS DISTINCT FROM p.mp_payment_id
 `
 
-type ResumoVendasFotografoRow struct {
-	TotalRecebido    string
-	PedidosPagos     int64
-	TotalPendente    string
-	PedidosPendentes int64
+type PagamentosDuplicadosRow struct {
+	Quantidade int64
+	Total      string
 }
 
-// Saldo do fotógrafo: somas calculadas no banco (exatas, sem float no Go).
-func (q *Queries) ResumoVendasFotografo(ctx context.Context, idFotografo int64) (ResumoVendasFotografoRow, error) {
-	row := q.db.QueryRowContext(ctx, resumoVendasFotografo, idFotografo)
-	var i ResumoVendasFotografoRow
+// Pagamentos aprovados além do que quitou o pedido: dinheiro a devolver.
+func (q *Queries) PagamentosDuplicados(ctx context.Context, idFotografo int64) (PagamentosDuplicadosRow, error) {
+	row := q.db.QueryRowContext(ctx, pagamentosDuplicados, idFotografo)
+	var i PagamentosDuplicadosRow
+	err := row.Scan(&i.Quantidade, &i.Total)
+	return i, err
+}
+
+const pedidoTemFotoJaComprada = `-- name: PedidoTemFotoJaComprada :one
+SELECT EXISTS(
+  SELECT 1
+  FROM pedidos p
+  INNER JOIN pedidos_fotos pf ON pf.id_pedido = p.id
+  INNER JOIN pedidos_fotos pf2 ON pf2.id_fotografia = pf.id_fotografia
+  INNER JOIN pedidos p2 ON p2.id = pf2.id_pedido
+  WHERE p.id = $1 AND p2.id <> p.id AND p2.id_cliente = p.id_cliente AND p2.status = 'pago'
+)
+`
+
+// Verdadeiro se alguma foto deste pedido já foi comprada em OUTRO pedido pago.
+func (q *Queries) PedidoTemFotoJaComprada(ctx context.Context, id int64) (bool, error) {
+	row := q.db.QueryRowContext(ctx, pedidoTemFotoJaComprada, id)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const pedidoTemFotoRemovida = `-- name: PedidoTemFotoRemovida :one
+SELECT EXISTS(
+  SELECT 1 FROM pedidos_fotos pf
+  INNER JOIN fotografias f ON f.id = pf.id_fotografia
+  WHERE pf.id_pedido = $1 AND f.ativo = FALSE
+)
+`
+
+// Verdadeiro se alguma foto do pedido foi retirada do álbum.
+func (q *Queries) PedidoTemFotoRemovida(ctx context.Context, idPedido int64) (bool, error) {
+	row := q.db.QueryRowContext(ctx, pedidoTemFotoRemovida, idPedido)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const pedidosConcorrentes = `-- name: PedidosConcorrentes :many
+SELECT o.id, o.id_cliente, o.id_album, o.status, o.valor_total, o.criado_em, o.mp_preference_id, o.mp_payment_id, o.referencia, o.pago_em, o.pix_tentativa, o.pix_expira_em, o.mp_preference_expira_em, o.recebedor_definido, o.id_conta_mp, o.taxa_plataforma
+FROM pedidos p
+INNER JOIN albuns a ON a.id = p.id_album
+INNER JOIN pedidos o ON o.id_cliente = p.id_cliente AND o.id_album = p.id_album AND o.id <> p.id
+WHERE p.id = $1
+  AND (a.lote OR EXISTS (
+      SELECT 1 FROM pedidos_fotos x
+      INNER JOIN pedidos_fotos y ON y.id_fotografia = x.id_fotografia
+      WHERE x.id_pedido = p.id AND y.id_pedido = o.id))
+  AND (o.status = 'pago' OR (o.status IN ('pendente', 'falhou') AND (
+      o.pix_expira_em > NOW()
+      OR o.mp_preference_expira_em > NOW()
+      OR (o.mp_preference_id IS NOT NULL AND o.mp_preference_expira_em IS NULL)
+      OR EXISTS (
+          SELECT 1 FROM pagamentos pg
+          WHERE pg.id_pedido = o.id AND pg.status IN ('pending', 'in_process', 'authorized')
+            AND (pg.expira_em IS NULL OR pg.expira_em > NOW())))))
+ORDER BY o.id
+`
+
+// Outros pedidos do cliente com alguma das mesmas fotos (ou do mesmo álbum
+// fechado) que já foram pagos ou ainda podem ser. Chame com
+// travarPedidosClienteAlbum.
+func (q *Queries) PedidosConcorrentes(ctx context.Context, id int64) ([]Pedido, error) {
+	rows, err := q.db.QueryContext(ctx, pedidosConcorrentes, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Pedido
+	for rows.Next() {
+		var i Pedido
+		if err := rows.Scan(
+			&i.ID,
+			&i.IDCliente,
+			&i.IDAlbum,
+			&i.Status,
+			&i.ValorTotal,
+			&i.CriadoEm,
+			&i.MpPreferenceID,
+			&i.MpPaymentID,
+			&i.Referencia,
+			&i.PagoEm,
+			&i.PixTentativa,
+			&i.PixExpiraEm,
+			&i.MpPreferenceExpiraEm,
+			&i.RecebedorDefinido,
+			&i.IDContaMp,
+			&i.TaxaPlataforma,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const reservarPreferencia = `-- name: ReservarPreferencia :exec
+UPDATE pedidos SET mp_preference_expira_em = $2 WHERE id = $1
+`
+
+type ReservarPreferenciaParams struct {
+	ID                   int64
+	MpPreferenceExpiraEm sql.NullTime
+}
+
+// Reserva o prazo do checkout antes de ele ser criado no MP.
+func (q *Queries) ReservarPreferencia(ctx context.Context, arg ReservarPreferenciaParams) error {
+	_, err := q.db.ExecContext(ctx, reservarPreferencia, arg.ID, arg.MpPreferenceExpiraEm)
+	return err
+}
+
+const resumoVendas = `-- name: ResumoVendas :one
+SELECT
+    COALESCE(SUM(v.valor_total) FILTER (WHERE v.status IN ('pago', 'estornado')), 0)::numeric(12,2)::text AS total_bruto,
+    COALESCE(SUM(v.valor_taxa) FILTER (WHERE v.status = 'pago'), 0)::numeric(12,2)::text AS total_taxas,
+    COALESCE(SUM(v.valor_liquido - v.valor_estornado) FILTER (WHERE v.status = 'pago'), 0)::numeric(12,2)::text AS total_liquido,
+    COALESCE(SUM(v.valor_estornado), 0)::numeric(12,2)::text AS total_estornado,
+    COALESCE(SUM(v.valor_total) FILTER (WHERE v.status = 'pendente'), 0)::numeric(12,2)::text AS total_pendente,
+    COALESCE(AVG(v.valor_total) FILTER (WHERE v.status IN ('pago', 'estornado') AND v.valor_total > 0), 0)::numeric(12,2)::text AS ticket_medio,
+    COALESCE(SUM(v.valor_total) FILTER (WHERE v.status = 'pago' AND v.valor_liquido IS NULL), 0)::numeric(12,2)::text AS total_sem_taxa,
+    COUNT(*) FILTER (WHERE v.status = 'pago') AS pedidos_pagos,
+    COUNT(*) FILTER (WHERE v.status = 'pendente') AS pedidos_pendentes,
+    COUNT(*) FILTER (WHERE v.status = 'falhou') AS pedidos_falhos,
+    COUNT(*) FILTER (WHERE v.status = 'estornado') AS pedidos_estornados,
+    COUNT(*) FILTER (WHERE v.status = 'pago' AND v.valor_liquido IS NULL) AS pedidos_sem_taxa
+FROM vendas_financeiro v
+WHERE v.id_fotografo = $1
+  AND v.data_ref >= COALESCE(NULLIF($2::text, '')::date, '-infinity'::date)
+  AND v.data_ref <= COALESCE(NULLIF($3::text, '')::date, 'infinity'::date)
+`
+
+type ResumoVendasParams struct {
+	IDFotografo int64
+	De          string
+	Ate         string
+}
+
+type ResumoVendasRow struct {
+	TotalBruto        string
+	TotalTaxas        string
+	TotalLiquido      string
+	TotalEstornado    string
+	TotalPendente     string
+	TicketMedio       string
+	TotalSemTaxa      string
+	PedidosPagos      int64
+	PedidosPendentes  int64
+	PedidosFalhos     int64
+	PedidosEstornados int64
+	PedidosSemTaxa    int64
+}
+
+// "Bruto" inclui o que foi estornado depois; "líquido" considera só pedidos
+// pagos com taxa conhecida, já descontados os estornos parciais.
+func (q *Queries) ResumoVendas(ctx context.Context, arg ResumoVendasParams) (ResumoVendasRow, error) {
+	row := q.db.QueryRowContext(ctx, resumoVendas, arg.IDFotografo, arg.De, arg.Ate)
+	var i ResumoVendasRow
 	err := row.Scan(
-		&i.TotalRecebido,
-		&i.PedidosPagos,
+		&i.TotalBruto,
+		&i.TotalTaxas,
+		&i.TotalLiquido,
+		&i.TotalEstornado,
 		&i.TotalPendente,
+		&i.TicketMedio,
+		&i.TotalSemTaxa,
+		&i.PedidosPagos,
 		&i.PedidosPendentes,
+		&i.PedidosFalhos,
+		&i.PedidosEstornados,
+		&i.PedidosSemTaxa,
 	)
 	return i, err
 }
 
-const atualizarPreferenciaPedido = `-- name: atualizarPreferenciaPedido :exec
-UPDATE pedidos SET mp_preference_id = $2 WHERE id = $1
+const salvarPagamento = `-- name: SalvarPagamento :exec
+INSERT INTO pagamentos (
+    id_pedido, mp_payment_id, metodo, tipo, status, status_detalhe,
+    valor_bruto, valor_taxa, valor_liquido, valor_estornado,
+    criado_em, aprovado_em, estornado_em, expira_em, atualizado_em
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+ON CONFLICT (mp_payment_id) DO UPDATE SET
+    metodo          = EXCLUDED.metodo,
+    tipo            = EXCLUDED.tipo,
+    status          = EXCLUDED.status,
+    status_detalhe  = EXCLUDED.status_detalhe,
+    valor_bruto     = EXCLUDED.valor_bruto,
+    valor_taxa      = COALESCE(pagamentos.valor_taxa, EXCLUDED.valor_taxa),
+    valor_liquido   = COALESCE(pagamentos.valor_liquido, EXCLUDED.valor_liquido),
+    valor_estornado = EXCLUDED.valor_estornado,
+    aprovado_em     = COALESCE(EXCLUDED.aprovado_em, pagamentos.aprovado_em),
+    estornado_em    = COALESCE(pagamentos.estornado_em, EXCLUDED.estornado_em),
+    expira_em       = COALESCE(EXCLUDED.expira_em, pagamentos.expira_em),
+    atualizado_em   = EXCLUDED.atualizado_em
+WHERE pagamentos.id_pedido = EXCLUDED.id_pedido
+  AND pagamentos.atualizado_em <= EXCLUDED.atualizado_em
+`
+
+type SalvarPagamentoParams struct {
+	IDPedido       int64
+	MpPaymentID    string
+	Metodo         string
+	Tipo           string
+	Status         string
+	StatusDetalhe  string
+	ValorBruto     string
+	ValorTaxa      sql.NullString
+	ValorLiquido   sql.NullString
+	ValorEstornado string
+	CriadoEm       time.Time
+	AprovadoEm     sql.NullTime
+	EstornadoEm    sql.NullTime
+	ExpiraEm       sql.NullTime
+	AtualizadoEm   time.Time
+}
+
+// Grava o estado de um pagamento. Uma resposta mais antiga que a já gravada é
+// ignorada; taxa e líquido, uma vez conhecidos, não são apagados.
+func (q *Queries) SalvarPagamento(ctx context.Context, arg SalvarPagamentoParams) error {
+	_, err := q.db.ExecContext(ctx, salvarPagamento,
+		arg.IDPedido,
+		arg.MpPaymentID,
+		arg.Metodo,
+		arg.Tipo,
+		arg.Status,
+		arg.StatusDetalhe,
+		arg.ValorBruto,
+		arg.ValorTaxa,
+		arg.ValorLiquido,
+		arg.ValorEstornado,
+		arg.CriadoEm,
+		arg.AprovadoEm,
+		arg.EstornadoEm,
+		arg.ExpiraEm,
+		arg.AtualizadoEm,
+	)
+	return err
+}
+
+const valorSobrepostoVenda = `-- name: ValorSobrepostoVenda :one
+SELECT COALESCE(SUM(s.valor), 0)::numeric(12,2)::text AS valor
+FROM pedidos_sobrepostos s
+WHERE s.id_pedido = $1
+`
+
+func (q *Queries) ValorSobrepostoVenda(ctx context.Context, idPedido int64) (string, error) {
+	row := q.db.QueryRowContext(ctx, valorSobrepostoVenda, idPedido)
+	var valor string
+	err := row.Scan(&valor)
+	return valor, err
+}
+
+const vendasPorMes = `-- name: VendasPorMes :many
+SELECT to_char(v.data_ref, 'YYYY-MM')::text AS mes,
+       SUM(v.valor_total)::numeric(12,2)::text AS bruto,
+       SUM(v.valor_estornado)::numeric(12,2)::text AS estornado,
+       COUNT(*) AS pedidos
+FROM vendas_financeiro v
+WHERE v.id_fotografo = $1
+  AND v.status IN ('pago', 'estornado')
+  AND v.data_ref >= COALESCE(NULLIF($2::text, '')::date, '-infinity'::date)
+  AND v.data_ref <= COALESCE(NULLIF($3::text, '')::date, 'infinity'::date)
+GROUP BY 1
+ORDER BY 1
+`
+
+type VendasPorMesParams struct {
+	IDFotografo int64
+	De          string
+	Ate         string
+}
+
+type VendasPorMesRow struct {
+	Mes       string
+	Bruto     string
+	Estornado string
+	Pedidos   int64
+}
+
+func (q *Queries) VendasPorMes(ctx context.Context, arg VendasPorMesParams) ([]VendasPorMesRow, error) {
+	rows, err := q.db.QueryContext(ctx, vendasPorMes, arg.IDFotografo, arg.De, arg.Ate)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []VendasPorMesRow
+	for rows.Next() {
+		var i VendasPorMesRow
+		if err := rows.Scan(
+			&i.Mes,
+			&i.Bruto,
+			&i.Estornado,
+			&i.Pedidos,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const vendasSobrepostas = `-- name: VendasSobrepostas :many
+SELECT s.id_pedido, (SUM(s.valor) OVER ())::numeric(12,2)::text AS total
+FROM pedidos_sobrepostos s
+WHERE s.id_fotografo = $1
+ORDER BY s.id_pedido
+`
+
+type VendasSobrepostasRow struct {
+	IDPedido int64
+	Total    string
+}
+
+// Vendas que repetem fotos já pagas pelo cliente em outro pedido.
+func (q *Queries) VendasSobrepostas(ctx context.Context, idFotografo int64) ([]VendasSobrepostasRow, error) {
+	rows, err := q.db.QueryContext(ctx, vendasSobrepostas, idFotografo)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []VendasSobrepostasRow
+	for rows.Next() {
+		var i VendasSobrepostasRow
+		if err := rows.Scan(&i.IDPedido, &i.Total); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const atualizarPreferenciaPedido = `-- name: atualizarPreferenciaPedido :execrows
+UPDATE pedidos SET mp_preference_id = $1::text, mp_preference_expira_em = $2::timestamptz
+WHERE id = $3 AND mp_preference_id IS NOT DISTINCT FROM $4::text
 `
 
 type atualizarPreferenciaPedidoParams struct {
-	ID             int64
-	MpPreferenceID sql.NullString
+	PreferenceID string
+	ExpiraEm     time.Time
+	ID           int64
+	Anterior     sql.NullString
 }
 
-func (q *Queries) atualizarPreferenciaPedido(ctx context.Context, arg atualizarPreferenciaPedidoParams) error {
-	_, err := q.db.ExecContext(ctx, atualizarPreferenciaPedido, arg.ID, arg.MpPreferenceID)
+// Guarda o checkout criado. A condição faz só um de dois cliques simultâneos valer.
+func (q *Queries) atualizarPreferenciaPedido(ctx context.Context, arg atualizarPreferenciaPedidoParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, atualizarPreferenciaPedido,
+		arg.PreferenceID,
+		arg.ExpiraEm,
+		arg.ID,
+		arg.Anterior,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const atualizarStatusPedido = `-- name: atualizarStatusPedido :exec
+UPDATE pedidos
+SET status = $1,
+    mp_payment_id = COALESCE($2::text, mp_payment_id),
+    pago_em = COALESCE(pago_em, $3::timestamptz)
+WHERE id = $4
+`
+
+type atualizarStatusPedidoParams struct {
+	Status      string
+	MpPaymentID sql.NullString
+	PagoEm      sql.NullTime
+	ID          int64
+}
+
+// Só deve ser chamada com a linha travada por ObterPedidoParaAtualizar.
+// pago_em guarda a primeira confirmação.
+func (q *Queries) atualizarStatusPedido(ctx context.Context, arg atualizarStatusPedidoParams) error {
+	_, err := q.db.ExecContext(ctx, atualizarStatusPedido,
+		arg.Status,
+		arg.MpPaymentID,
+		arg.PagoEm,
+		arg.ID,
+	)
 	return err
 }
 
@@ -323,7 +925,7 @@ func (q *Queries) clienteComprouAlbum(ctx context.Context, arg clienteComprouAlb
 const criarPedido = `-- name: criarPedido :one
 INSERT INTO pedidos (id_cliente, id_album, status, valor_total, referencia)
 VALUES ($1, $2, 'pendente', $3, $4)
-RETURNING id, id_cliente, id_album, status, valor_total, criado_em, mp_preference_id, mp_payment_id, referencia
+RETURNING id, id_cliente, id_album, status, valor_total, criado_em, mp_preference_id, mp_payment_id, referencia, pago_em, pix_tentativa, pix_expira_em, mp_preference_expira_em, recebedor_definido, id_conta_mp, taxa_plataforma
 `
 
 type criarPedidoParams struct {
@@ -351,6 +953,13 @@ func (q *Queries) criarPedido(ctx context.Context, arg criarPedidoParams) (Pedid
 		&i.MpPreferenceID,
 		&i.MpPaymentID,
 		&i.Referencia,
+		&i.PagoEm,
+		&i.PixTentativa,
+		&i.PixExpiraEm,
+		&i.MpPreferenceExpiraEm,
+		&i.RecebedorDefinido,
+		&i.IDContaMp,
+		&i.TaxaPlataforma,
 	)
 	return i, err
 }
@@ -369,6 +978,51 @@ type criarPedidoFotoParams struct {
 
 func (q *Queries) criarPedidoFoto(ctx context.Context, arg criarPedidoFotoParams) error {
 	_, err := q.db.ExecContext(ctx, criarPedidoFoto, arg.IDPedido, arg.IDFotografia, arg.ValorUnitario)
+	return err
+}
+
+const descartarPagamentoPendente = `-- name: descartarPagamentoPendente :exec
+UPDATE pagamentos SET status = 'cancelled', status_detalhe = 'not_found'
+WHERE mp_payment_id = $1 AND status = 'pending'
+  AND (expira_em IS NULL OR expira_em < NOW())
+`
+
+// Pagamento que o MP não encontra (404): deixa de contar como pendente, mas só
+// depois do prazo. Antes disso o QR ainda pode ser pago, e descartá-lo por uma
+// falha momentânea geraria um segundo QR para o mesmo pedido.
+func (q *Queries) descartarPagamentoPendente(ctx context.Context, mpPaymentID string) error {
+	_, err := q.db.ExecContext(ctx, descartarPagamentoPendente, mpPaymentID)
+	return err
+}
+
+const encerrarTentativaPix = `-- name: encerrarTentativaPix :exec
+UPDATE pedidos SET pix_expira_em = NULL WHERE id = $1 AND pix_tentativa = $2
+`
+
+type encerrarTentativaPixParams struct {
+	ID           int64
+	PixTentativa int64
+}
+
+// Descarta a tentativa informada para que a próxima use outra chave.
+func (q *Queries) encerrarTentativaPix(ctx context.Context, arg encerrarTentativaPixParams) error {
+	_, err := q.db.ExecContext(ctx, encerrarTentativaPix, arg.ID, arg.PixTentativa)
+	return err
+}
+
+const fecharPreferenciaPedido = `-- name: fecharPreferenciaPedido :exec
+UPDATE pedidos SET mp_preference_expira_em = NOW()
+WHERE id = $1 AND mp_preference_id IS NOT DISTINCT FROM $2::text
+`
+
+type fecharPreferenciaPedidoParams struct {
+	ID           int64
+	PreferenceID sql.NullString
+}
+
+// O checkout informado não pode mais ser pago.
+func (q *Queries) fecharPreferenciaPedido(ctx context.Context, arg fecharPreferenciaPedidoParams) error {
+	_, err := q.db.ExecContext(ctx, fecharPreferenciaPedido, arg.ID, arg.PreferenceID)
 	return err
 }
 
@@ -407,17 +1061,94 @@ func (q *Queries) listarFotoIDsCompradas(ctx context.Context, arg listarFotoIDsC
 	return items, nil
 }
 
-const registrarPagamentoPedido = `-- name: registrarPagamentoPedido :exec
-UPDATE pedidos SET status = $2, mp_payment_id = $3 WHERE id = $1
+const obterPedidoEquivalente = `-- name: obterPedidoEquivalente :one
+SELECT p.id, p.id_cliente, p.id_album, p.status, p.valor_total, p.criado_em, p.mp_preference_id, p.mp_payment_id, p.referencia, p.pago_em, p.pix_tentativa, p.pix_expira_em, p.mp_preference_expira_em, p.recebedor_definido, p.id_conta_mp, p.taxa_plataforma FROM pedidos p
+WHERE p.id_cliente = $1
+  AND p.id_album = $2
+  AND p.status IN ('pendente', 'falhou')
+  AND p.referencia IS NOT NULL
+  AND p.valor_total = $3
+  AND (NOT p.recebedor_definido OR (p.id_conta_mp IS NOT DISTINCT FROM $4::bigint))
+  AND (SELECT string_agg(pf.id_fotografia::text, ',' ORDER BY pf.id_fotografia)
+       FROM pedidos_fotos pf WHERE pf.id_pedido = p.id) = $5::text
+ORDER BY p.id DESC
+LIMIT 1
 `
 
-type registrarPagamentoPedidoParams struct {
-	ID          int64
-	Status      string
-	MpPaymentID sql.NullString
+type obterPedidoEquivalenteParams struct {
+	IDCliente  int64
+	IDAlbum    int64
+	ValorTotal string
+	IDContaMp  sql.NullInt64
+	FotoIds    string
 }
 
-func (q *Queries) registrarPagamentoPedido(ctx context.Context, arg registrarPagamentoPedidoParams) error {
-	_, err := q.db.ExecContext(ctx, registrarPagamentoPedido, arg.ID, arg.Status, arg.MpPaymentID)
+// Pedido ainda não pago com as mesmas fotos (IDs em ordem crescente, separados
+// por vírgula) e o mesmo total.
+func (q *Queries) obterPedidoEquivalente(ctx context.Context, arg obterPedidoEquivalenteParams) (Pedido, error) {
+	row := q.db.QueryRowContext(ctx, obterPedidoEquivalente,
+		arg.IDCliente,
+		arg.IDAlbum,
+		arg.ValorTotal,
+		arg.IDContaMp,
+		arg.FotoIds,
+	)
+	var i Pedido
+	err := row.Scan(
+		&i.ID,
+		&i.IDCliente,
+		&i.IDAlbum,
+		&i.Status,
+		&i.ValorTotal,
+		&i.CriadoEm,
+		&i.MpPreferenceID,
+		&i.MpPaymentID,
+		&i.Referencia,
+		&i.PagoEm,
+		&i.PixTentativa,
+		&i.PixExpiraEm,
+		&i.MpPreferenceExpiraEm,
+		&i.RecebedorDefinido,
+		&i.IDContaMp,
+		&i.TaxaPlataforma,
+	)
+	return i, err
+}
+
+const reservarTentativaPix = `-- name: reservarTentativaPix :one
+UPDATE pedidos
+SET pix_tentativa = CASE WHEN pix_expira_em > $1::timestamptz THEN pix_tentativa ELSE pix_tentativa + 1 END,
+    pix_expira_em = CASE WHEN pix_expira_em > $1::timestamptz THEN pix_expira_em ELSE $2::timestamptz END
+WHERE id = $3 AND status IN ('pendente', 'falhou')
+RETURNING pix_tentativa, pix_expira_em
+`
+
+type reservarTentativaPixParams struct {
+	Minimo        time.Time
+	NovaExpiracao time.Time
+	ID            int64
+}
+
+type reservarTentativaPixRow struct {
+	PixTentativa int64
+	PixExpiraEm  sql.NullTime
+}
+
+// Reserva a tentativa de PIX: mantém a atual se ela ainda tem prazo, senão abre
+// a próxima. O UPDATE trava a linha, então cliques simultâneos recebem a mesma.
+func (q *Queries) reservarTentativaPix(ctx context.Context, arg reservarTentativaPixParams) (reservarTentativaPixRow, error) {
+	row := q.db.QueryRowContext(ctx, reservarTentativaPix, arg.Minimo, arg.NovaExpiracao, arg.ID)
+	var i reservarTentativaPixRow
+	err := row.Scan(&i.PixTentativa, &i.PixExpiraEm)
+	return i, err
+}
+
+const travarPedidosClienteAlbum = `-- name: travarPedidosClienteAlbum :exec
+SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))
+`
+
+// Serializa a criação de pedidos do mesmo cliente no mesmo álbum.
+func (q *Queries) travarPedidosClienteAlbum(ctx context.Context, chave string) error {
+	_, err := q.db.ExecContext(ctx, travarPedidosClienteAlbum, chave)
 	return err
 }

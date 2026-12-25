@@ -1,11 +1,14 @@
 .git
+.claude/
 .env
 .env.*
 tmp/
 public/
 frontend/node_modules/
+facial/
+**/*_test.go
 Dockerfile
+.dockerignore
 docker-compose.yaml
 CLAUDE.md
 README.md
-

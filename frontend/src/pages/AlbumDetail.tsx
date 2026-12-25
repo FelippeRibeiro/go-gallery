@@ -1,13 +1,14 @@
-import { useEffect, useRef, useState } from 'react'
-import { useParams, Link, useNavigate } from 'react-router-dom'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { useParams, Link, useNavigate, useSearchParams } from 'react-router-dom'
 import {
-  ArrowLeft, Calendar, DollarSign, Globe, ImagePlus, Images,
-  Loader2, Lock, Mail, ShoppingCart, Users, X,
+  ArrowLeft, Calendar, Check, DollarSign, Globe, ImagePlus, Images,
+  Loader2, Lock, Mail, Pencil, ScanFace, ShoppingCart, Users, X,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import {
   DndContext,
   closestCenter,
+  KeyboardSensor,
   PointerSensor,
   useSensor,
   useSensors,
@@ -16,6 +17,7 @@ import {
 import {
   SortableContext,
   rectSortingStrategy,
+  sortableKeyboardCoordinates,
   useSortable,
   arrayMove,
 } from '@dnd-kit/sortable'
@@ -26,9 +28,14 @@ import PhotoUpload from '@/components/PhotoUpload'
 import InviteModal from '@/components/InviteModal'
 import InvitesManager from '@/components/InvitesManager'
 import Lightbox from '@/components/Lightbox'
+import FaceGate from '@/components/FaceGate'
 import SkeletonImage from '@/components/SkeletonImage'
+import StateMessage from '@/components/StateMessage'
 import { useAuth } from '@/context/AuthContext'
-import { getAlbum, getPublicAlbum, updateVisibility, deletePhoto, uploadCover, listPhotos, reorderPhotos } from '@/api/albums'
+import { useAlbumSocket } from '@/hooks/useAlbumSocket'
+import { formatEventDate } from '@/lib/dates'
+import { apiError, formatBRL } from '@/lib/format'
+import { getAlbum, getPublicAlbum, updateVisibility, deletePhoto, uploadCover, reorderPhotos } from '@/api/albums'
 import { createOrder } from '@/api/orders'
 import type { Album, Foto, FotoPublica } from '@/types'
 import { Button } from '@/components/ui/button'
@@ -60,10 +67,16 @@ function AlbumDetailSkeleton() {
 
 // ─── Client view ──────────────────────────────────────────────────────────────
 
-function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, authenticated }: { album: Album; fotos: FotoPublica[]; compradas: number[]; comprado: boolean; authenticated: boolean }) {
+function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, vendaDisponivel, authenticated, tokenRosto }: { album: Album; vendaDisponivel: boolean; fotos: FotoPublica[]; compradas: number[]; comprado: boolean; authenticated: boolean; tokenRosto?: string | null }) {
   const navigate = useNavigate()
-  const [selected, setSelected] = useState<Set<number>>(new Set())
-  const [selectMode, setSelectMode] = useState(false)
+  // ?selecionar=1,2 chega da busca por rosto com as fotos já marcadas.
+  const [searchParams] = useSearchParams()
+  const [selected, setSelected] = useState<Set<number>>(() => {
+    if (!authenticated || !vendaDisponivel || album.Lote) return new Set()
+    const pedidas = new Set((searchParams.get('selecionar') ?? '').split(',').map(Number))
+    return new Set(allFotos.filter((f) => pedidas.has(f.id) && !compradas.includes(f.id)).map((f) => f.id))
+  })
+  const [selectMode, setSelectMode] = useState(selected.size > 0)
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null)
   const [ordering, setOrdering] = useState(false)
 
@@ -72,6 +85,14 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, authenti
   const compradasSet = new Set(compradas)
   const fotos = allFotos
   const lightboxPhotos = fotos.map(f => ({ id: f.id, url: f.url_baixa }))
+
+  // Uma foto selecionada pode ser removida pelo fotógrafo enquanto a página está aberta.
+  useEffect(() => {
+    setSelected((prev) => {
+      const next = new Set(allFotos.filter((f) => prev.has(f.id)).map((f) => f.id))
+      return next.size === prev.size ? prev : next
+    })
+  }, [allFotos])
 
   const toggle = (id: number) =>
     setSelected((prev) => {
@@ -100,19 +121,20 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, authenti
 
   const handleFinalize = async () => {
     if (!authenticated) {
-      navigate(`/login?redirect=/albums/${album.ID}`)
+      navigate(`/login?redirect=${encodeURIComponent(`/albums/${album.ID}`)}`)
       return
     }
     setOrdering(true)
     try {
       const fotoIds = album.Lote ? [] : Array.from(selected)
-      const result = await createOrder(album.ID, fotoIds)
-      toast.success('Pedido criado! Escolha a forma de pagamento.')
+      const result = await createOrder(album.ID, fotoIds, tokenRosto ?? undefined)
+      toast.success(result.status === 'pago'
+        ? 'Tudo certo! Suas fotos já estão liberadas.'
+        : 'Pedido criado! Escolha a forma de pagamento.')
       // A escolha do método (PIX ou cartão) acontece na tela do pedido.
       navigate(`/orders/${result.pedido_id}`)
-    } catch (e: unknown) {
-      const msg = (e as { response?: { data?: { error?: string } } })?.response?.data?.error ?? 'Erro ao criar pedido'
-      toast.error(msg)
+    } catch (e) {
+      toast.error(apiError(e, 'Erro ao criar pedido'))
     } finally {
       setOrdering(false)
     }
@@ -140,9 +162,7 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, authenti
           <div className="flex flex-wrap gap-4 text-xs text-muted-foreground mt-2">
             <span className="flex items-center gap-1">
               <Calendar className="h-3.5 w-3.5" />
-              {new Date(album.DataEvento).toLocaleDateString('pt-BR', {
-                day: '2-digit', month: 'long', year: 'numeric',
-              })}
+              {formatEventDate(album.DataEvento)}
             </span>
             <span className="flex items-center gap-1">
               <Images className="h-3.5 w-3.5" />
@@ -151,8 +171,8 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, authenti
             <span className="flex items-center gap-1">
               <DollarSign className="h-3.5 w-3.5" />
               {album.Lote
-                ? `R$ ${album.ValorAlbum} (álbum completo)`
-                : `R$ ${unitPrice.toFixed(2)} / foto`}
+                ? `${formatBRL(album.ValorAlbum)} (álbum completo)`
+                : `${formatBRL(unitPrice)} por foto`}
             </span>
           </div>
         </div>
@@ -160,10 +180,16 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, authenti
 
       <Separator />
 
+      {!vendaDisponivel && !comprado && fotos.length > 0 && (
+        <p className="rounded-lg border border-warning/40 bg-warning/10 p-4 text-sm">
+          As vendas deste álbum estão pausadas. Você pode ver as fotos e voltar mais tarde para comprar.
+        </p>
+      )}
+
       {/* Visitante deslogado: apenas visualização */}
-      {!authenticated && fotos.length > 0 && (
+      {!authenticated && vendaDisponivel && fotos.length > 0 && (
         <p className="text-sm text-muted-foreground">
-          <Link to={`/login?redirect=/albums/${album.ID}`} className="text-primary hover:underline font-medium">
+          <Link to={`/login?redirect=${encodeURIComponent(`/albums/${album.ID}`)}`} className="text-primary hover:underline font-medium">
             Entre na sua conta
           </Link>{' '}
           para selecionar e comprar fotos.
@@ -173,7 +199,7 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, authenti
       {/* Venda completa (lote) já comprada: novas fotos entram automaticamente
           no pedido pago — nada de marcação "comprada" nem recompra. */}
       {authenticated && album.Lote && comprado && (
-        <div className="flex items-center justify-between gap-4 rounded-lg border border-emerald-700/50 bg-emerald-950/30 p-4">
+        <div className="flex items-center justify-between gap-4 rounded-lg border border-success/40 bg-success/10 p-4">
           <div>
             <p className="text-sm font-medium">Você já comprou este álbum</p>
             <p className="text-xs text-muted-foreground">
@@ -187,12 +213,12 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, authenti
       )}
 
       {/* Compra de álbum completo (lote) — somente autenticado */}
-      {authenticated && fotos.length > 0 && album.Lote && !comprado && (
+      {authenticated && vendaDisponivel && fotos.length > 0 && album.Lote && !comprado && (
         <div className="flex items-center justify-between rounded-lg border border-border p-4">
           <div>
             <p className="text-sm font-medium">Álbum completo</p>
             <p className="text-xs text-muted-foreground">
-              {fotos.length} foto{fotos.length !== 1 ? 's' : ''} por R$ {Number(album.ValorAlbum).toFixed(2)}
+              {fotos.length} foto{fotos.length !== 1 ? 's' : ''} por {formatBRL(album.ValorAlbum)}
             </p>
           </div>
           <Button size="sm" onClick={handleFinalize} disabled={ordering}>
@@ -204,7 +230,7 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, authenti
       )}
 
       {/* Select mode toggle (compra por foto) — somente autenticado */}
-      {authenticated && fotos.length > 0 && !album.Lote && (
+      {authenticated && vendaDisponivel && fotos.length > 0 && !album.Lote && (
         <div className="flex items-center justify-between">
           <p className="text-sm text-muted-foreground">
             {selectMode ? 'Clique nas fotos para selecionar' : 'Ative a seleção para escolher fotos'}
@@ -229,22 +255,25 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, authenti
           {fotos.map((foto, i) => {
             const comprada = compradasSet.has(foto.id)
             return (
-            <div
+            <button
+              type="button"
               key={foto.id}
               onClick={() => handlePhotoClick(foto, i)}
-              className={`relative aspect-square rounded-lg overflow-hidden bg-muted group ${
+              aria-pressed={selectMode && !comprada ? selected.has(foto.id) : undefined}
+              aria-label={`${selectMode ? 'Selecionar' : 'Ampliar'}: foto ${i + 1} de ${fotos.length}${comprada ? ' (comprada)' : ''}`}
+              className={`relative block aspect-square rounded-lg overflow-hidden bg-muted group ${
                 selectMode ? (comprada ? 'cursor-not-allowed' : 'cursor-pointer') : 'cursor-zoom-in'
               }`}
             >
               <SkeletonImage
                 src={foto.url_baixa}
-                alt={`Foto ${foto.id}`}
+                alt=""
                 className={`object-cover transition-transform duration-300 ${comprada ? 'opacity-60' : 'group-hover:scale-105'}`}
                 loading="lazy"
               />
               {/* Marca de foto já comprada */}
               {comprada && (
-                <div className="absolute top-2 left-2 rounded-full bg-emerald-600/90 px-2 py-0.5 text-[10px] font-semibold text-white">
+                <div className="absolute top-2 left-2 rounded-full bg-success px-2 py-0.5 text-xs font-medium text-success-foreground">
                   Comprada
                 </div>
               )}
@@ -252,15 +281,13 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, authenti
               {selectMode && !comprada && (
                 <div className={`absolute inset-0 transition-colors ${selected.has(foto.id) ? 'bg-primary/40' : 'bg-transparent group-hover:bg-white/10'}`}>
                   {selected.has(foto.id) && (
-                    <div className="absolute top-2 right-2 h-5 w-5 rounded-full bg-primary flex items-center justify-center">
-                      <svg className="h-3 w-3 text-white" viewBox="0 0 12 12" fill="none">
-                        <path d="M2 6l3 3 5-5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-                      </svg>
+                    <div className="absolute right-2 top-2 flex h-5 w-5 items-center justify-center rounded-full bg-primary text-primary-foreground">
+                      <Check className="h-3.5 w-3.5" />
                     </div>
                   )}
                 </div>
               )}
-            </div>
+            </button>
             )
           })}
         </div>
@@ -284,7 +311,7 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, authenti
               <p className="text-sm font-semibold">
                 {selected.size} foto{selected.size !== 1 ? 's' : ''} selecionada{selected.size !== 1 ? 's' : ''}
               </p>
-              <p className="text-xs text-muted-foreground">R$ {total.toFixed(2)}</p>
+              <p className="text-xs text-muted-foreground">{formatBRL(total)}</p>
             </div>
           </div>
           <div className="flex gap-2">
@@ -327,24 +354,26 @@ function SortablePhotoItem({ foto }: { foto: Foto }) {
 
 // ─── Photographer view ────────────────────────────────────────────────────────
 
-function PhotographerAlbumView({ album: initialAlbum, fotos: initialFotos }: { album: Album; fotos: Foto[] }) {
+function PhotographerAlbumView({ album: initialAlbum, fotos, setFotos }: { album: Album; fotos: Foto[]; setFotos: React.Dispatch<React.SetStateAction<Foto[]>> }) {
   const { user } = useAuth()
   const albumId = initialAlbum.ID
   const coverInputRef = useRef<HTMLInputElement>(null)
   const [showParticipants, setShowParticipants] = useState(false)
 
   const [album, setAlbum] = useState(initialAlbum)
-  const [fotos, setFotos] = useState(initialFotos)
   const [visibilityLoading, setVisibilityLoading] = useState(false)
   const [coverUploading, setCoverUploading] = useState(false)
-  const [totalFotos, setTotalFotos] = useState(initialFotos.length)
-  const [loadingMore, setLoadingMore] = useState(false)
   const [reorderMode, setReorderMode] = useState(false)
+  // Ordem ao entrar no modo de reordenação, para o "Cancelar" desfazer a mudança.
+  const ordemAnterior = useRef<number[]>([])
   const [savingOrder, setSavingOrder] = useState(false)
 
   const isOwner = album.IDFotografo === user?.id
 
-  const sensors = useSensors(useSensor(PointerSensor))
+  const sensors = useSensors(
+    useSensor(PointerSensor),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
+  )
 
   const handleDragEnd = (event: DragEndEvent) => {
     const { active, over } = event
@@ -356,14 +385,20 @@ function PhotographerAlbumView({ album: initialAlbum, fotos: initialFotos }: { a
     })
   }
 
+  const cancelarOrdem = () => {
+    const posicao = new Map(ordemAnterior.current.map((id, i) => [id, i]))
+    setFotos((prev) => [...prev].sort((a, b) => (posicao.get(a.ID) ?? Infinity) - (posicao.get(b.ID) ?? Infinity) || a.ID - b.ID))
+    setReorderMode(false)
+  }
+
   const handleSaveOrder = async () => {
     setSavingOrder(true)
     try {
       await reorderPhotos(albumId, fotos.map((f) => f.ID))
       setReorderMode(false)
       toast.success('Ordem salva!')
-    } catch {
-      toast.error('Erro ao salvar ordem')
+    } catch (e) {
+      toast.error(apiError(e, 'Erro ao salvar ordem'))
     } finally {
       setSavingOrder(false)
     }
@@ -375,8 +410,8 @@ function PhotographerAlbumView({ album: initialAlbum, fotos: initialFotos }: { a
       const updated = await updateVisibility(albumId, publico)
       setAlbum(updated)
       toast.success(publico ? 'Álbum tornado público' : 'Álbum tornado privado')
-    } catch {
-      toast.error('Erro ao alterar visibilidade')
+    } catch (e) {
+      toast.error(apiError(e, 'Erro ao alterar visibilidade'))
     } finally {
       setVisibilityLoading(false)
     }
@@ -388,8 +423,7 @@ function PhotographerAlbumView({ album: initialAlbum, fotos: initialFotos }: { a
       setFotos((prev) => prev.filter((f) => f.ID !== foto.ID))
       toast.success('Foto removida')
     } catch (e) {
-      const msg = (e as { response?: { data?: { error?: string } } })?.response?.data?.error ?? 'Erro ao remover foto'
-      toast.error(msg)
+      toast.error(apiError(e, 'Erro ao remover foto'))
     }
   }
 
@@ -401,24 +435,11 @@ function PhotographerAlbumView({ album: initialAlbum, fotos: initialFotos }: { a
       const updated = await uploadCover(albumId, file)
       setAlbum(updated)
       toast.success('Capa atualizada!')
-    } catch {
-      toast.error('Erro ao enviar capa')
+    } catch (e) {
+      toast.error(apiError(e, 'Erro ao enviar capa'))
     } finally {
       setCoverUploading(false)
       if (coverInputRef.current) coverInputRef.current.value = ''
-    }
-  }
-
-  const handleLoadMore = async () => {
-    setLoadingMore(true)
-    try {
-      const res = await listPhotos(albumId, fotos.length)
-      setFotos((prev) => [...prev, ...res.fotos as Foto[]])
-      setTotalFotos(res.total)
-    } catch {
-      toast.error('Erro ao carregar mais fotos')
-    } finally {
-      setLoadingMore(false)
     }
   }
 
@@ -429,7 +450,7 @@ function PhotographerAlbumView({ album: initialAlbum, fotos: initialFotos }: { a
         <div className="relative w-full h-48 sm:h-64 rounded-xl overflow-hidden group">
           <SkeletonImage src={album.CapaUrl.String} alt="Capa do álbum" className="object-cover" />
           {isOwner && (
-            <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+            <div className="absolute inset-0 bg-black/40 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 touch:opacity-100 flex items-center justify-center">
               <Button variant="secondary" size="sm" disabled={coverUploading} onClick={() => coverInputRef.current?.click()}>
                 <ImagePlus className="h-4 w-4" />
                 Trocar capa
@@ -449,11 +470,16 @@ function PhotographerAlbumView({ album: initialAlbum, fotos: initialFotos }: { a
             <div className="flex flex-wrap items-center gap-2 mb-1">
               <h1 className="text-2xl font-bold truncate">{album.Titulo}</h1>
               <Badge variant={album.Lote ? 'default' : 'secondary'}>
-                {album.Lote ? 'Lote' : 'Por foto'}
+                {album.Lote ? 'Álbum completo' : 'Por foto'}
               </Badge>
               <Badge variant="outline" className="gap-1">
                 {album.Publico ? <><Globe className="h-3 w-3" /> Público</> : <><Lock className="h-3 w-3" /> Privado</>}
               </Badge>
+              {album.PrivadoRosto && (
+                <Badge variant="outline" className="gap-1">
+                  <ScanFace className="h-3 w-3" /> Por rosto
+                </Badge>
+              )}
             </div>
             {album.Descricao?.Valid && (
               <p className="text-sm text-muted-foreground mb-2">{album.Descricao.String}</p>
@@ -461,7 +487,7 @@ function PhotographerAlbumView({ album: initialAlbum, fotos: initialFotos }: { a
             <div className="flex flex-wrap gap-4 text-xs text-muted-foreground">
               <span className="flex items-center gap-1">
                 <Calendar className="h-3.5 w-3.5" />
-                {new Date(album.DataEvento).toLocaleDateString('pt-BR', { day: '2-digit', month: 'long', year: 'numeric' })}
+                {formatEventDate(album.DataEvento)}
               </span>
               <span className="flex items-center gap-1">
                 <Images className="h-3.5 w-3.5" />
@@ -469,7 +495,7 @@ function PhotographerAlbumView({ album: initialAlbum, fotos: initialFotos }: { a
               </span>
               <span className="flex items-center gap-1">
                 <DollarSign className="h-3.5 w-3.5" />
-                {album.Lote ? `R$ ${album.ValorAlbum} (lote)` : `R$ ${album.ValorUnitarioFotografia} / foto`}
+                {album.Lote ? `${formatBRL(album.ValorAlbum)} (álbum completo)` : `${formatBRL(album.ValorUnitarioFotografia)} por foto`}
               </span>
             </div>
           </div>
@@ -484,6 +510,13 @@ function PhotographerAlbumView({ album: initialAlbum, fotos: initialFotos }: { a
               </Label>
               <Switch id="visibility" checked={album.Publico} disabled={visibilityLoading} onCheckedChange={handleVisibilityToggle} />
             </div>
+
+            <Button variant="outline" size="sm" asChild>
+              <Link to={`/albums/${albumId}/edit`}>
+                <Pencil className="h-4 w-4" />
+                Editar
+              </Link>
+            </Button>
 
             <Button variant="outline" size="sm" onClick={() => setShowParticipants(true)}>
               <Users className="h-4 w-4" />
@@ -532,7 +565,7 @@ function PhotographerAlbumView({ album: initialAlbum, fotos: initialFotos }: { a
       {/* Upload photos (owner + collaborators) */}
       <div className="space-y-2">
         <h2 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">Adicionar fotos</h2>
-        <PhotoUpload albumId={albumId} onUploaded={(foto) => setFotos((prev) => [foto, ...prev])} />
+        <PhotoUpload albumId={albumId} onUploaded={(foto) => setFotos((prev) => [...prev.filter((f) => f.ID !== foto.ID), foto])} />
       </div>
 
       <Separator />
@@ -543,20 +576,19 @@ function PhotographerAlbumView({ album: initialAlbum, fotos: initialFotos }: { a
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
             Galeria · {fotos.length} foto{fotos.length !== 1 ? 's' : ''}
-            {totalFotos > fotos.length ? ` (${totalFotos} total)` : ''}
           </h2>
           {fotos.length > 1 && (
             <div className="flex gap-2">
               {reorderMode ? (
                 <>
-                  <Button size="sm" variant="ghost" onClick={() => setReorderMode(false)} disabled={savingOrder}>Cancelar</Button>
+                  <Button size="sm" variant="ghost" onClick={cancelarOrdem} disabled={savingOrder}>Cancelar</Button>
                   <Button size="sm" onClick={handleSaveOrder} disabled={savingOrder}>
                     {savingOrder ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : null}
                     Salvar ordem
                   </Button>
                 </>
               ) : (
-                <Button size="sm" variant="ghost" onClick={() => setReorderMode(true)}>Reordenar</Button>
+                <Button size="sm" variant="ghost" onClick={() => { ordemAnterior.current = fotos.map((f) => f.ID); setReorderMode(true) }}>Reordenar</Button>
               )}
             </div>
           )}
@@ -574,14 +606,6 @@ function PhotographerAlbumView({ album: initialAlbum, fotos: initialFotos }: { a
           <PhotoGrid fotos={fotos} onDelete={handleDeletePhoto} />
         )}
 
-        {fotos.length < totalFotos && (
-          <div className="flex justify-center pt-2">
-            <Button variant="outline" size="sm" onClick={handleLoadMore} disabled={loadingMore}>
-              {loadingMore ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : null}
-              Carregar mais ({totalFotos - fotos.length} restantes)
-            </Button>
-          </div>
-        )}
       </div>
     </div>
   )
@@ -591,80 +615,142 @@ function PhotographerAlbumView({ album: initialAlbum, fotos: initialFotos }: { a
 
 type ViewMode = 'manage' | 'view'
 
+/** Evento ao vivo traz só o preview; o restante não é usado na galeria. */
+function fotoDoEvento(foto: FotoPublica, albumId: number): Foto {
+  return {
+    ID: foto.id, UrlAlta: '', UrlBaixa: foto.url_baixa, Descricao: { String: '', Valid: false },
+    IDFotografo: 0, IDAlbum: albumId, ValorUnitario: '0.00', Ativo: true, CriadoEm: foto.criado_em, Ordem: 0,
+  }
+}
+
 export default function AlbumDetail() {
   const { id } = useParams<{ id: string }>()
   const albumId = Number(id)
   const { isAuthenticated } = useAuth()
 
   const [album, setAlbum] = useState<Album | null>(null)
-  const [fotos, setFotos] = useState<Foto[] | FotoPublica[]>([])
+  const [fotosGestao, setFotosGestao] = useState<Foto[]>([])
+  const [fotosPublicas, setFotosPublicas] = useState<FotoPublica[]>([])
   const [compradas, setCompradas] = useState<number[]>([])
   const [comprado, setComprado] = useState(false)
+  const [vendaDisponivel, setVendaDisponivel] = useState(true)
+  const [bloqueadoRosto, setBloqueadoRosto] = useState(false)
+  const [tokenRosto, setTokenRosto] = useState<string | null>(null)
   const [mode, setMode] = useState<ViewMode>('view')
   const [loading, setLoading] = useState(true)
-  const [notFound, setNotFound] = useState(false)
+  const [erro, setErro] = useState<'ausente' | 'falha' | null>(null)
+  // Descarta respostas de carregamentos que já foram substituídos por outro.
+  const pedidoAtual = useRef(0)
 
-  useEffect(() => {
-    let cancelled = false
+  const load = useCallback(async (silencioso = false) => {
+    const pedido = ++pedidoAtual.current
+    const vigente = () => pedido === pedidoAtual.current
+    if (!silencioso) setLoading(true)
+    if (!silencioso) { setTokenRosto(null); setBloqueadoRosto(false) }
 
-    async function load() {
-      setLoading(true)
-      setNotFound(false)
+    const naoEncontrado = (e: unknown) =>
+      [400, 403, 404].includes((e as { response?: { status: number } })?.response?.status ?? 0)
 
+    try {
       // Usuário autenticado: tenta acesso por vínculo (dono/colaborador/cliente)
       // ou como visitante de álbum público — o backend retorna o "papel".
       if (isAuthenticated) {
-        try {
-          const res = await getAlbum(albumId)
-          if (cancelled) return
-          setAlbum(res.album)
-          setFotos(res.fotos)
-          setCompradas(res.compradas ?? [])
-          setComprado(res.comprado ?? false)
-          setMode(res.papel === 'dono' || res.papel === 'colaborador' ? 'manage' : 'view')
-          setLoading(false)
-          return
-        } catch {
-          // Sem acesso autenticado — tenta como álbum público
-        }
-      }
-
-      try {
-        const res = await getPublicAlbum(albumId)
-        if (cancelled) return
+        const res = await getAlbum(albumId)
+        if (!vigente()) return
+        const gestao = res.papel === 'dono' || res.papel === 'colaborador'
         setAlbum(res.album)
-        setFotos(res.fotos)
+        if (gestao) setFotosGestao(res.fotos)
+        else setFotosPublicas(res.fotos as unknown as FotoPublica[])
+        setCompradas(res.compradas ?? [])
+        setComprado(res.comprado ?? false)
+        setVendaDisponivel(res.venda_disponivel ?? true)
+        setBloqueadoRosto(res.bloqueado_rosto ?? false)
+        setMode(gestao ? 'manage' : 'view')
+      } else {
+        const res = await getPublicAlbum(albumId)
+        if (!vigente()) return
+        setAlbum(res.album)
+        setFotosPublicas(res.fotos)
+        setCompradas([])
+        setComprado(false)
+        setVendaDisponivel(res.venda_disponivel ?? true)
+        setBloqueadoRosto(res.bloqueado_rosto ?? false)
         setMode('view')
-      } catch {
-        if (!cancelled) setNotFound(true)
-      } finally {
-        if (!cancelled) setLoading(false)
       }
+      setErro(null)
+    } catch (e) {
+      if (!vigente()) return
+      if (naoEncontrado(e)) setErro('ausente')
+      else if (!silencioso) setErro('falha')
+    } finally {
+      if (vigente()) setLoading(false)
     }
-
-    load()
-    return () => { cancelled = true }
   }, [albumId, isAuthenticated])
+
+  useEffect(() => {
+    load()
+    return () => { pedidoAtual.current++ }
+  }, [load])
+
+  // Em álbum liberado por rosto, o cliente só deve ver as fotos em que foi
+  // reconhecido — nada de receber fotos novas por push.
+  useAlbumSocket(albumId, isAuthenticated && !loading && !erro && !(bloqueadoRosto && mode === 'view'), {
+    onNewPhoto: (foto) => {
+      setFotosGestao((prev) => (prev.some((f) => f.ID === foto.id) ? prev : [...prev, fotoDoEvento(foto, albumId)]))
+      setFotosPublicas((prev) => (prev.some((f) => f.id === foto.id) ? prev : [...prev, foto]))
+    },
+    onPhotoRemoved: (fotoId) => {
+      setFotosGestao((prev) => prev.filter((f) => f.ID !== fotoId))
+      setFotosPublicas((prev) => prev.filter((f) => f.id !== fotoId))
+    },
+    onReconnect: () => load(true),
+  })
 
   if (loading) return <PublicOrAppLayout><AlbumDetailSkeleton /></PublicOrAppLayout>
 
-  if (notFound || !album) return (
+  if (erro || !album) return (
     <PublicOrAppLayout>
-      <div className="flex flex-col items-center justify-center h-64 gap-4">
-        <p className="text-muted-foreground">Álbum não encontrado.</p>
-        <Button asChild variant="outline">
-          <Link to={isAuthenticated ? '/dashboard' : '/discover'}>Voltar</Link>
-        </Button>
-      </div>
+      <StateMessage
+        tone={erro === 'falha' ? 'error' : 'default'}
+        title={erro === 'falha' ? 'Não foi possível carregar o álbum' : 'Álbum não encontrado'}
+        description={erro === 'falha'
+          ? 'Verifique sua conexão e tente de novo.'
+          : 'Ele pode ter sido removido ou estar disponível só para convidados.'}
+        action={
+          <>
+            {erro === 'falha' && <Button onClick={() => load()}>Tentar de novo</Button>}
+            {!isAuthenticated && erro !== 'falha' && (
+              <Button asChild>
+                <Link to={`/login?redirect=${encodeURIComponent(`/albums/${albumId}`)}`}>Entrar</Link>
+              </Button>
+            )}
+            <Button asChild variant="outline">
+              <Link to={isAuthenticated ? '/dashboard' : '/discover'}>Voltar</Link>
+            </Button>
+          </>
+        }
+      />
     </PublicOrAppLayout>
   )
 
   return (
     <PublicOrAppLayout>
       {mode === 'manage' ? (
-        <PhotographerAlbumView album={album} fotos={fotos as Foto[]} />
+        <PhotographerAlbumView key={album.ID} album={album} fotos={fotosGestao} setFotos={setFotosGestao} />
+      ) : bloqueadoRosto && !tokenRosto ? (
+        <FaceGate
+          key={album.ID}
+          album={album}
+          onUnlocked={(dados) => {
+            setFotosPublicas(dados.fotos)
+            setTokenRosto(dados.token ?? '')
+            setCompradas(dados.compradas ?? [])
+            setComprado(dados.comprado ?? false)
+            setVendaDisponivel(dados.venda_disponivel ?? true)
+          }}
+        />
       ) : (
-        <ClientAlbumView album={album} fotos={fotos as FotoPublica[]} compradas={compradas} comprado={comprado} authenticated={isAuthenticated} />
+        <ClientAlbumView key={album.ID} album={album} fotos={fotosPublicas} compradas={compradas} comprado={comprado} vendaDisponivel={vendaDisponivel} authenticated={isAuthenticated} tokenRosto={tokenRosto} />
       )}
     </PublicOrAppLayout>
   )

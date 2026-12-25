@@ -11,6 +11,8 @@ package db
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"time"
 )
 
 // ─── Type aliases para resultados de JOIN ─────────────────────────────────────
@@ -21,8 +23,8 @@ type FotografoAlbumInfo = ListarFotografosAlbumRow
 type PedidoFotoInfo = ListarFotosPedidoRow
 type PedidoResumo = ListarPedidosResumoPorClienteRow
 type FotografoPublico = ListarFotografosComAlbumPublicoRow
-type VendaInfo = ListarVendasPorFotografoRow
-type VendasResumo = ResumoVendasFotografoRow
+type VendaInfo = ListarVendasRow
+type VendasResumo = ResumoVendasRow
 
 // ─── Wrappers com args posicionais ────────────────────────────────────────────
 
@@ -164,42 +166,74 @@ func (q *Queries) ClienteComprouAlbum(ctx context.Context, idCliente, idAlbum in
 	})
 }
 
-// AtualizarPreferenciaPedido grava o ID da preference do Mercado Pago no pedido.
-func (q *Queries) AtualizarPreferenciaPedido(ctx context.Context, id int64, preferenceID string) error {
-	return q.atualizarPreferenciaPedido(ctx, atualizarPreferenciaPedidoParams{
-		ID:             id,
-		MpPreferenceID: sql.NullString{String: preferenceID, Valid: preferenceID != ""},
+// AtualizarPreferenciaPedido grava o checkout criado no Mercado Pago, se o
+// pedido ainda aponta para o anterior. false = outra requisição gravou antes.
+func (q *Queries) AtualizarPreferenciaPedido(ctx context.Context, id int64, anterior sql.NullString, preferenceID string, expira time.Time) (bool, error) {
+	n, err := q.atualizarPreferenciaPedido(ctx, atualizarPreferenciaPedidoParams{
+		ID:           id,
+		Anterior:     anterior,
+		PreferenceID: preferenceID,
+		ExpiraEm:     expira,
+	})
+	return n > 0, err
+}
+
+// FecharPreferenciaPedido registra que o checkout informado não pode mais ser pago.
+func (q *Queries) FecharPreferenciaPedido(ctx context.Context, id int64, preferenceID sql.NullString) error {
+	return q.fecharPreferenciaPedido(ctx, fecharPreferenciaPedidoParams{ID: id, PreferenceID: preferenceID})
+}
+
+// TravarPedidosClienteAlbum serializa, até o fim da transação, a criação de
+// pedidos do mesmo cliente no mesmo álbum.
+func (q *Queries) TravarPedidosClienteAlbum(ctx context.Context, idCliente, idAlbum int64) error {
+	return q.travarPedidosClienteAlbum(ctx, fmt.Sprintf("pedido:%d:%d", idCliente, idAlbum))
+}
+
+// ObterPedidoEquivalente devolve um pedido ainda não pago com as mesmas fotos e
+// o mesmo total, ou sql.ErrNoRows. fotoIDs: IDs em ordem crescente, separados
+// por vírgula.
+func (q *Queries) ObterPedidoEquivalente(ctx context.Context, idCliente, idAlbum int64, valorTotal, fotoIDs string, conta sql.NullInt64) (Pedido, error) {
+	return q.obterPedidoEquivalente(ctx, obterPedidoEquivalenteParams{
+		IDContaMp:  conta,
+		IDCliente:  idCliente,
+		IDAlbum:    idAlbum,
+		ValorTotal: valorTotal,
+		FotoIds:    fotoIDs,
 	})
 }
 
-// RegistrarPagamentoPedido atualiza o status do pedido e grava o ID do pagamento do MP.
-func (q *Queries) RegistrarPagamentoPedido(ctx context.Context, id int64, status, paymentID string) error {
-	return q.registrarPagamentoPedido(ctx, registrarPagamentoPedidoParams{
+// AtualizarStatusPedido grava o status do pedido. Chame somente com a linha
+// travada por ObterPedidoParaAtualizar. paymentID vazio mantém o atual; pagoEm
+// só é gravado se ainda não houver data.
+func (q *Queries) AtualizarStatusPedido(ctx context.Context, id int64, status, paymentID string, pagoEm sql.NullTime) error {
+	return q.atualizarStatusPedido(ctx, atualizarStatusPedidoParams{
 		ID:          id,
 		Status:      status,
 		MpPaymentID: sql.NullString{String: paymentID, Valid: paymentID != ""},
+		PagoEm:      pagoEm,
 	})
 }
 
-// MarcarPedidoPagoSeNaoPago marca o pedido como 'pago' de forma atômica, apenas
-// se ele ainda não estiver pago. Retorna true somente quando ESTA chamada
-// efetuou a transição (linha afetada). Isso garante que os efeitos colaterais
-// do pagamento (e-mail de confirmação, vínculo cliente↔álbum) ocorram uma única
-// vez, mesmo quando o webhook do Mercado Pago e o polling do frontend chegam
-// concorrentemente.
-func (q *Queries) MarcarPedidoPagoSeNaoPago(ctx context.Context, id int64, paymentID string) (bool, error) {
-	res, err := q.db.ExecContext(ctx,
-		`UPDATE pedidos SET status = 'pago', mp_payment_id = $2 WHERE id = $1 AND status <> 'pago'`,
-		id, sql.NullString{String: paymentID, Valid: paymentID != ""},
-	)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	return n > 0, nil
+// ReservarTentativaPix devolve o número e a expiração da tentativa de PIX em
+// curso, abrindo uma nova se a atual expira antes de minimo. Cliques
+// simultâneos recebem a mesma tentativa. sql.ErrNoRows = pedido não pagável.
+func (q *Queries) ReservarTentativaPix(ctx context.Context, id int64, minimo, novaExpiracao time.Time) (int64, time.Time, error) {
+	t, err := q.reservarTentativaPix(ctx, reservarTentativaPixParams{
+		ID:            id,
+		Minimo:        minimo,
+		NovaExpiracao: novaExpiracao,
+	})
+	return t.PixTentativa, t.PixExpiraEm.Time, err
+}
+
+// EncerrarTentativaPix descarta a tentativa, se ela ainda for a atual.
+func (q *Queries) EncerrarTentativaPix(ctx context.Context, id, tentativa int64) error {
+	return q.encerrarTentativaPix(ctx, encerrarTentativaPixParams{ID: id, PixTentativa: tentativa})
+}
+
+// DescartarPagamentoPendente cancela localmente um pagamento que o MP não conhece mais.
+func (q *Queries) DescartarPagamentoPendente(ctx context.Context, mpPaymentID string) error {
+	return q.descartarPagamentoPendente(ctx, mpPaymentID)
 }
 
 // AtualizarBioFotografo salva o texto de bio; bio é TEXT NULL no banco.

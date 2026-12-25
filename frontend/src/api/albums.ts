@@ -1,29 +1,39 @@
 import api from './client'
-import type { Album, AlbumComFotos, Foto, FotoPublica, FotografoPublico, FotografoPublicoResponse, InvitesResponse } from '../types'
+import type { Album, AlbumComFotos, Colaborador, ConviteCriado, Foto, FotoPublica, FotografoPublico, FotografoPublicoResponse, InvitesResponse } from '../types'
 
 export const listAlbums = () =>
   api.get<Album[]>('/albums').then((r) => r.data)
 
-export const createAlbum = (data: {
+export interface DadosAlbum {
   titulo: string
-  descricao?: string
+  descricao: string
   data_evento: string
   lote: boolean
-  publico?: boolean
-  valor_album?: string
-  valor_unitario_fotografia?: string
-}) => api.post<Album>('/albums', data).then((r) => r.data)
+  busca_facial: boolean
+  privado_rosto: boolean
+  valor_album: string
+  valor_unitario_fotografia: string
+}
+
+export const createAlbum = (data: DadosAlbum & { publico: boolean }) =>
+  api.post<Album>('/albums', data).then((r) => r.data)
+
+export const updateAlbum = (id: number, data: Partial<DadosAlbum>) =>
+  api.patch<Album>(`/albums/${id}`, data).then((r) => r.data)
+
+// O álbum some das listas; quem já comprou mantém os downloads.
+export const deleteAlbum = (id: number) => api.delete(`/albums/${id}`)
 
 export type PapelAlbum = 'dono' | 'colaborador' | 'cliente' | 'visitante'
 
 export const getAlbum = (id: number) =>
-  api.get<AlbumComFotos & { papel?: PapelAlbum; compradas?: number[]; comprado?: boolean }>(`/albums/${id}`).then((r) => r.data)
+  api.get<AlbumComFotos & { papel?: PapelAlbum; compradas?: number[]; comprado?: boolean; venda_disponivel?: boolean; bloqueado_rosto?: boolean }>(`/albums/${id}`).then((r) => r.data)
 
 export const updateVisibility = (albumId: number, publico: boolean) =>
   api.patch<Album>(`/albums/${albumId}/visibility`, { publico }).then((r) => r.data)
 
 export const inviteClient = (albumId: number, email: string) =>
-  api.post(`/albums/${albumId}/invite`, { email }).then((r) => r.data)
+  api.post<ConviteCriado>(`/albums/${albumId}/invite`, { email }).then((r) => r.data)
 
 export const uploadPhoto = (albumId: number, file: File, onProgress?: (pct: number) => void) => {
   const form = new FormData()
@@ -51,7 +61,7 @@ export const listPublicAlbums = () =>
   api.get<Album[]>('/public/albums').then((r) => r.data)
 
 export const getPublicAlbum = (id: number) =>
-  api.get<{ album: Album; fotos: FotoPublica[]; papel?: PapelAlbum }>(`/public/albums/${id}`).then((r) => r.data)
+  api.get<{ album: Album; fotos: FotoPublica[]; papel?: PapelAlbum; venda_disponivel?: boolean; bloqueado_rosto?: boolean }>(`/public/albums/${id}`).then((r) => r.data)
 
 export const listInvites = (albumId: number) =>
   api.get<InvitesResponse>(`/albums/${albumId}/invites`).then((r) => r.data)
@@ -60,7 +70,7 @@ export const revokeInvite = (albumId: number, inviteId: number) =>
   api.delete(`/albums/${albumId}/invites/${inviteId}`)
 
 export const invitePhotographer = (albumId: number, email: string) =>
-  api.post(`/albums/${albumId}/invite-photographer`, { email }).then((r) => r.data)
+  api.post<Colaborador>(`/albums/${albumId}/invite-photographer`, { email }).then((r) => r.data)
 
 export const removePhotographer = (albumId: number, faId: number) =>
   api.delete(`/albums/${albumId}/photographers/${faId}`)
@@ -69,7 +79,7 @@ export const removeClient = (albumId: number, caId: number) =>
   api.delete(`/albums/${albumId}/clients/${caId}`)
 
 export const resendInvite = (albumId: number, inviteId: number) =>
-  api.post(`/albums/${albumId}/invites/${inviteId}/resend`).then((r) => r.data)
+  api.post<{ expires_at: string }>(`/albums/${albumId}/invites/${inviteId}/resend`).then((r) => r.data)
 
 export const reorderPhotos = (albumId: number, fotoIds: number[]) =>
   api.put(`/albums/${albumId}/photos/reorder`, { foto_ids: fotoIds })

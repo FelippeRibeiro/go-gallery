@@ -35,9 +35,9 @@ func (q *Queries) ContarPedidosDaFotografia(ctx context.Context, idFotografia in
 }
 
 const criarAlbum = `-- name: CriarAlbum :one
-INSERT INTO albuns (titulo, descricao, data_evento, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-RETURNING id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url
+INSERT INTO albuns (titulo, descricao, data_evento, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, busca_facial, privado_rosto)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+RETURNING id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto
 `
 
 type CriarAlbumParams struct {
@@ -49,6 +49,8 @@ type CriarAlbumParams struct {
 	ValorAlbum              string
 	ValorUnitarioFotografia string
 	Publico                 bool
+	BuscaFacial             bool
+	PrivadoRosto            bool
 }
 
 func (q *Queries) CriarAlbum(ctx context.Context, arg CriarAlbumParams) (Albun, error) {
@@ -61,6 +63,8 @@ func (q *Queries) CriarAlbum(ctx context.Context, arg CriarAlbumParams) (Albun, 
 		arg.ValorAlbum,
 		arg.ValorUnitarioFotografia,
 		arg.Publico,
+		arg.BuscaFacial,
+		arg.PrivadoRosto,
 	)
 	var i Albun
 	err := row.Scan(
@@ -76,15 +80,17 @@ func (q *Queries) CriarAlbum(ctx context.Context, arg CriarAlbumParams) (Albun, 
 		&i.ValorUnitarioFotografia,
 		&i.Publico,
 		&i.CapaUrl,
+		&i.BuscaFacial,
+		&i.PrivadoRosto,
 	)
 	return i, err
 }
 
 const criarFotografia = `-- name: CriarFotografia :one
 
-INSERT INTO fotografias (url_alta, url_baixa, descricao, id_fotografo, id_album, valor_unitario)
-VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING id, url_alta, url_baixa, descricao, id_fotografo, id_album, valor_unitario, ativo, criado_em, ordem
+INSERT INTO fotografias (url_alta, url_baixa, descricao, id_fotografo, id_album, valor_unitario, tamanho)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+RETURNING id, url_alta, url_baixa, descricao, id_fotografo, id_album, valor_unitario, ativo, criado_em, ordem, tamanho
 `
 
 type CriarFotografiaParams struct {
@@ -94,6 +100,7 @@ type CriarFotografiaParams struct {
 	IDFotografo   int64
 	IDAlbum       int64
 	ValorUnitario string
+	Tamanho       int64
 }
 
 // ─── Fotografias ──────────────────────────────────────────────────────────────
@@ -105,6 +112,7 @@ func (q *Queries) CriarFotografia(ctx context.Context, arg CriarFotografiaParams
 		arg.IDFotografo,
 		arg.IDAlbum,
 		arg.ValorUnitario,
+		arg.Tamanho,
 	)
 	var i Fotografia
 	err := row.Scan(
@@ -118,6 +126,7 @@ func (q *Queries) CriarFotografia(ctx context.Context, arg CriarFotografiaParams
 		&i.Ativo,
 		&i.CriadoEm,
 		&i.Ordem,
+		&i.Tamanho,
 	)
 	return i, err
 }
@@ -141,7 +150,7 @@ func (q *Queries) DesativarFotografia(ctx context.Context, id int64) error {
 }
 
 const listarAlbunsColaborador = `-- name: ListarAlbunsColaborador :many
-SELECT a.id, a.titulo, a.descricao, a.data_evento, a.criado_em, a.ativo, a.id_fotografo, a.lote, a.valor_album, a.valor_unitario_fotografia, a.publico, a.capa_url
+SELECT a.id, a.titulo, a.descricao, a.data_evento, a.criado_em, a.ativo, a.id_fotografo, a.lote, a.valor_album, a.valor_unitario_fotografia, a.publico, a.capa_url, a.busca_facial, a.privado_rosto
 FROM albuns a
 INNER JOIN fotografos_albuns fa ON fa.id_album = a.id
 WHERE fa.id_fotografo = $1 AND a.ativo = TRUE
@@ -170,6 +179,8 @@ func (q *Queries) ListarAlbunsColaborador(ctx context.Context, idFotografo int64
 			&i.ValorUnitarioFotografia,
 			&i.Publico,
 			&i.CapaUrl,
+			&i.BuscaFacial,
+			&i.PrivadoRosto,
 		); err != nil {
 			return nil, err
 		}
@@ -185,7 +196,7 @@ func (q *Queries) ListarAlbunsColaborador(ctx context.Context, idFotografo int64
 }
 
 const listarAlbunsPorCliente = `-- name: ListarAlbunsPorCliente :many
-SELECT a.id, a.titulo, a.descricao, a.data_evento, a.criado_em, a.ativo, a.id_fotografo, a.lote, a.valor_album, a.valor_unitario_fotografia, a.publico, a.capa_url
+SELECT a.id, a.titulo, a.descricao, a.data_evento, a.criado_em, a.ativo, a.id_fotografo, a.lote, a.valor_album, a.valor_unitario_fotografia, a.publico, a.capa_url, a.busca_facial, a.privado_rosto
 FROM albuns a
 INNER JOIN clientes_albuns ca ON ca.id_album = a.id
 WHERE ca.id_cliente = $1 AND a.ativo = TRUE
@@ -214,6 +225,8 @@ func (q *Queries) ListarAlbunsPorCliente(ctx context.Context, idCliente int64) (
 			&i.ValorUnitarioFotografia,
 			&i.Publico,
 			&i.CapaUrl,
+			&i.BuscaFacial,
+			&i.PrivadoRosto,
 		); err != nil {
 			return nil, err
 		}
@@ -229,7 +242,7 @@ func (q *Queries) ListarAlbunsPorCliente(ctx context.Context, idCliente int64) (
 }
 
 const listarAlbunsPorFotografo = `-- name: ListarAlbunsPorFotografo :many
-SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url FROM albuns
+SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto FROM albuns
 WHERE id_fotografo = $1 AND ativo = TRUE
 ORDER BY criado_em DESC
 `
@@ -256,6 +269,8 @@ func (q *Queries) ListarAlbunsPorFotografo(ctx context.Context, idFotografo int6
 			&i.ValorUnitarioFotografia,
 			&i.Publico,
 			&i.CapaUrl,
+			&i.BuscaFacial,
+			&i.PrivadoRosto,
 		); err != nil {
 			return nil, err
 		}
@@ -271,8 +286,9 @@ func (q *Queries) ListarAlbunsPorFotografo(ctx context.Context, idFotografo int6
 }
 
 const listarAlbunsPublicos = `-- name: ListarAlbunsPublicos :many
-SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url FROM albuns
-WHERE publico = TRUE AND ativo = TRUE
+SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto FROM albuns
+WHERE publico = TRUE AND ativo = TRUE AND privado_rosto = FALSE
+  AND EXISTS (SELECT 1 FROM usuarios u WHERE u.id = albuns.id_fotografo AND u.ativo)
 ORDER BY criado_em DESC
 `
 
@@ -298,6 +314,8 @@ func (q *Queries) ListarAlbunsPublicos(ctx context.Context) ([]Albun, error) {
 			&i.ValorUnitarioFotografia,
 			&i.Publico,
 			&i.CapaUrl,
+			&i.BuscaFacial,
+			&i.PrivadoRosto,
 		); err != nil {
 			return nil, err
 		}
@@ -313,8 +331,8 @@ func (q *Queries) ListarAlbunsPublicos(ctx context.Context) ([]Albun, error) {
 }
 
 const listarAlbunsPublicosPorFotografo = `-- name: ListarAlbunsPublicosPorFotografo :many
-SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url FROM albuns
-WHERE publico = TRUE AND ativo = TRUE AND id_fotografo = $1
+SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto FROM albuns
+WHERE publico = TRUE AND ativo = TRUE AND privado_rosto = FALSE AND id_fotografo = $1
 ORDER BY criado_em DESC
 `
 
@@ -340,6 +358,8 @@ func (q *Queries) ListarAlbunsPublicosPorFotografo(ctx context.Context, idFotogr
 			&i.ValorUnitarioFotografia,
 			&i.Publico,
 			&i.CapaUrl,
+			&i.BuscaFacial,
+			&i.PrivadoRosto,
 		); err != nil {
 			return nil, err
 		}
@@ -355,7 +375,7 @@ func (q *Queries) ListarAlbunsPublicosPorFotografo(ctx context.Context, idFotogr
 }
 
 const listarFotografiasPorAlbum = `-- name: ListarFotografiasPorAlbum :many
-SELECT id, url_alta, url_baixa, descricao, id_fotografo, id_album, valor_unitario, ativo, criado_em, ordem FROM fotografias
+SELECT id, url_alta, url_baixa, descricao, id_fotografo, id_album, valor_unitario, ativo, criado_em, ordem, tamanho FROM fotografias
 WHERE id_album = $1 AND ativo = TRUE
 ORDER BY ordem ASC, id ASC
 `
@@ -380,6 +400,7 @@ func (q *Queries) ListarFotografiasPorAlbum(ctx context.Context, idAlbum int64) 
 			&i.Ativo,
 			&i.CriadoEm,
 			&i.Ordem,
+			&i.Tamanho,
 		); err != nil {
 			return nil, err
 		}
@@ -395,7 +416,7 @@ func (q *Queries) ListarFotografiasPorAlbum(ctx context.Context, idAlbum int64) 
 }
 
 const obterAlbumPorID = `-- name: ObterAlbumPorID :one
-SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url FROM albuns
+SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto FROM albuns
 WHERE id = $1 AND ativo = TRUE
 `
 
@@ -415,15 +436,21 @@ func (q *Queries) ObterAlbumPorID(ctx context.Context, id int64) (Albun, error) 
 		&i.ValorUnitarioFotografia,
 		&i.Publico,
 		&i.CapaUrl,
+		&i.BuscaFacial,
+		&i.PrivadoRosto,
 	)
 	return i, err
 }
 
 const obterAlbumPublico = `-- name: ObterAlbumPublico :one
-SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url FROM albuns
-WHERE id = $1 AND publico = TRUE AND ativo = TRUE
+SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto FROM albuns
+WHERE albuns.id = $1 AND albuns.ativo = TRUE
+  AND (albuns.publico = TRUE OR albuns.privado_rosto = TRUE)
+  AND EXISTS (SELECT 1 FROM usuarios u WHERE u.id = albuns.id_fotografo AND u.ativo)
 `
 
+// Álbuns públicos e também os liberados por rosto: estes precisam ser abertos
+// por link para mostrar o portão de reconhecimento (as fotos só saem no unlock).
 func (q *Queries) ObterAlbumPublico(ctx context.Context, id int64) (Albun, error) {
 	row := q.db.QueryRowContext(ctx, obterAlbumPublico, id)
 	var i Albun
@@ -440,12 +467,14 @@ func (q *Queries) ObterAlbumPublico(ctx context.Context, id int64) (Albun, error
 		&i.ValorUnitarioFotografia,
 		&i.Publico,
 		&i.CapaUrl,
+		&i.BuscaFacial,
+		&i.PrivadoRosto,
 	)
 	return i, err
 }
 
 const obterFotografiaPorID = `-- name: ObterFotografiaPorID :one
-SELECT id, url_alta, url_baixa, descricao, id_fotografo, id_album, valor_unitario, ativo, criado_em, ordem FROM fotografias WHERE id = $1
+SELECT id, url_alta, url_baixa, descricao, id_fotografo, id_album, valor_unitario, ativo, criado_em, ordem, tamanho FROM fotografias WHERE id = $1
 `
 
 func (q *Queries) ObterFotografiaPorID(ctx context.Context, id int64) (Fotografia, error) {
@@ -462,6 +491,7 @@ func (q *Queries) ObterFotografiaPorID(ctx context.Context, id int64) (Fotografi
 		&i.Ativo,
 		&i.CriadoEm,
 		&i.Ordem,
+		&i.Tamanho,
 	)
 	return i, err
 }
@@ -494,7 +524,7 @@ func (q *Queries) associarClienteAlbum(ctx context.Context, arg associarClienteA
 
 const atualizarCapaAlbum = `-- name: atualizarCapaAlbum :one
 UPDATE albuns SET capa_url = $2 WHERE id = $1
-RETURNING id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url
+RETURNING id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto
 `
 
 type atualizarCapaAlbumParams struct {
@@ -518,6 +548,8 @@ func (q *Queries) atualizarCapaAlbum(ctx context.Context, arg atualizarCapaAlbum
 		&i.ValorUnitarioFotografia,
 		&i.Publico,
 		&i.CapaUrl,
+		&i.BuscaFacial,
+		&i.PrivadoRosto,
 	)
 	return i, err
 }
@@ -539,7 +571,7 @@ func (q *Queries) atualizarOrdemFotografia(ctx context.Context, arg atualizarOrd
 
 const atualizarPublicoAlbum = `-- name: atualizarPublicoAlbum :one
 UPDATE albuns SET publico = $2 WHERE id = $1
-RETURNING id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url
+RETURNING id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto
 `
 
 type atualizarPublicoAlbumParams struct {
@@ -563,12 +595,14 @@ func (q *Queries) atualizarPublicoAlbum(ctx context.Context, arg atualizarPublic
 		&i.ValorUnitarioFotografia,
 		&i.Publico,
 		&i.CapaUrl,
+		&i.BuscaFacial,
+		&i.PrivadoRosto,
 	)
 	return i, err
 }
 
 const listarFotografiasPorAlbumPaginado = `-- name: listarFotografiasPorAlbumPaginado :many
-SELECT id, url_alta, url_baixa, descricao, id_fotografo, id_album, valor_unitario, ativo, criado_em, ordem FROM fotografias
+SELECT id, url_alta, url_baixa, descricao, id_fotografo, id_album, valor_unitario, ativo, criado_em, ordem, tamanho FROM fotografias
 WHERE id_album = $1 AND ativo = TRUE
 ORDER BY ordem ASC, id ASC
 LIMIT $2 OFFSET $3
@@ -600,6 +634,7 @@ func (q *Queries) listarFotografiasPorAlbumPaginado(ctx context.Context, arg lis
 			&i.Ativo,
 			&i.CriadoEm,
 			&i.Ordem,
+			&i.Tamanho,
 		); err != nil {
 			return nil, err
 		}

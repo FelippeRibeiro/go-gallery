@@ -1,12 +1,28 @@
 package email
 
 import (
+	"bytes"
+	"context"
 	"crypto/tls"
-	"encoding/base64"
+	"errors"
 	"fmt"
+	"html/template"
+	"mime"
+	"net"
+	"net/mail"
 	"net/smtp"
+	"net/url"
 	"os"
 	"strings"
+	"time"
+	"unicode"
+
+	"github.com/FelippeRibeiro/go-gallery/internal/plataforma"
+)
+
+const (
+	timeoutConexao = 10 * time.Second
+	timeoutEnvio   = 45 * time.Second
 )
 
 type Config struct {
@@ -31,14 +47,54 @@ func loadConfig() Config {
 	}
 }
 
-func buildMsg(from, to, subject, htmlBody string) []byte {
-	encoded := "=?UTF-8?B?" + base64.StdEncoding.EncodeToString([]byte(subject)) + "?="
+// Configurado informa se há um servidor SMTP definido.
+func Configurado() bool { return loadConfig().Host != "" }
+
+// appURL devolve a URL pública do frontend, sem barra no final.
+func appURL() string {
+	if u := os.Getenv("APP_URL"); u != "" {
+		return strings.TrimRight(u, "/")
+	}
+	return "http://localhost:5173"
+}
+
+// LinkConvite monta o link de aceite de um convite.
+func LinkConvite(token string) string {
+	return appURL() + "/accept-invite?token=" + url.QueryEscape(token)
+}
+
+// semControle troca quebras de linha e outros caracteres de controle por
+// espaço, para que um texto do usuário não crie cabeçalhos novos.
+func semControle(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// endereco valida um endereço de cabeçalho. Quebras de linha são recusadas.
+func endereco(s string) (*mail.Address, error) {
+	if strings.ContainsFunc(s, unicode.IsControl) {
+		return nil, errors.New("endereço de e-mail inválido")
+	}
+	a, err := mail.ParseAddress(s)
+	if err != nil {
+		return nil, fmt.Errorf("endereço de e-mail inválido: %w", err)
+	}
+	return a, nil
+}
+
+func buildMsg(from, to *mail.Address, subject, htmlBody string) []byte {
 	lines := []string{
-		"From: " + from,
-		"To: " + to,
-		"Subject: " + encoded,
+		"From: " + from.String(),
+		"To: " + to.String(),
+		"Subject: " + mime.BEncoding.Encode("UTF-8", semControle(subject)),
+		"Date: " + time.Now().Format(time.RFC1123Z),
 		"MIME-Version: 1.0",
 		`Content-Type: text/html; charset="UTF-8"`,
+		"Content-Transfer-Encoding: 8bit",
 		"",
 		htmlBody,
 	}
@@ -48,97 +104,153 @@ func buildMsg(from, to, subject, htmlBody string) []byte {
 func send(to, subject, htmlBody string) error {
 	cfg := loadConfig()
 	if cfg.Host == "" {
-		return fmt.Errorf("SMTP_HOST não configurado")
+		return errors.New("SMTP_HOST não configurado")
 	}
-
-	msg := buildMsg(cfg.From, to, subject, htmlBody)
-	auth := smtp.PlainAuth("", cfg.User, cfg.Pass, cfg.Host)
-	addr := cfg.Host + ":" + cfg.Port
-
-	// Porta 465 → SSL implícito (tls.Dial)
-	if cfg.Port == "465" {
-		return sendSSL(addr, cfg.Host, auth, cfg.From, to, msg)
+	remetente, err := endereco(cfg.From)
+	if err != nil {
+		return fmt.Errorf("SMTP_FROM: %w", err)
 	}
-
-	// Porta 587 / 25 → STARTTLS via smtp.SendMail
-	return smtp.SendMail(addr, auth, cfg.From, []string{to}, msg)
+	destinatario, err := endereco(to)
+	if err != nil {
+		return err
+	}
+	return entregar(cfg, remetente.Address, destinatario.Address, buildMsg(remetente, destinatario, subject, htmlBody))
 }
 
-// sendSSL estabelece uma conexão TLS direta (porta 465) e envia o e-mail.
-func sendSSL(addr, host string, auth smtp.Auth, from, to string, msg []byte) error {
-	conn, err := tls.Dial("tcp", addr, &tls.Config{ServerName: host})
+// entregar abre a conexão (TLS direto na porta 465, STARTTLS nas demais quando
+// o servidor oferece) e envia a mensagem, com tempo limite.
+func entregar(cfg Config, from, to string, msg []byte) error {
+	addr := net.JoinHostPort(cfg.Host, cfg.Port)
+	tlsCfg := &tls.Config{ServerName: cfg.Host}
+	dialer := &net.Dialer{Timeout: timeoutConexao}
+
+	var conn net.Conn
+	var err error
+	if cfg.Port == "465" {
+		conn, err = tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
+	} else {
+		conn, err = dialer.Dial("tcp", addr)
+	}
 	if err != nil {
-		return fmt.Errorf("tls.Dial: %w", err)
+		return fmt.Errorf("conexão SMTP: %w", err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(timeoutEnvio)); err != nil {
+		return err
 	}
 
-	client, err := smtp.NewClient(conn, host)
+	client, err := smtp.NewClient(conn, cfg.Host)
 	if err != nil {
 		return fmt.Errorf("smtp.NewClient: %w", err)
 	}
 	defer client.Close()
 
-	if err = client.Auth(auth); err != nil {
-		return fmt.Errorf("auth: %w", err)
+	if cfg.Port != "465" {
+		if ok, _ := client.Extension("STARTTLS"); ok {
+			if err := client.StartTLS(tlsCfg); err != nil {
+				return fmt.Errorf("STARTTLS: %w", err)
+			}
+		}
 	}
-	if err = client.Mail(from); err != nil {
+	if cfg.User != "" {
+		// PlainAuth se recusa a enviar a senha sem TLS (exceto em localhost).
+		if err := client.Auth(smtp.PlainAuth("", cfg.User, cfg.Pass, cfg.Host)); err != nil {
+			return fmt.Errorf("auth: %w", err)
+		}
+	}
+	if err := client.Mail(from); err != nil {
 		return fmt.Errorf("MAIL FROM: %w", err)
 	}
-	if err = client.Rcpt(to); err != nil {
+	if err := client.Rcpt(to); err != nil {
 		return fmt.Errorf("RCPT TO: %w", err)
 	}
 	w, err := client.Data()
 	if err != nil {
 		return fmt.Errorf("DATA: %w", err)
 	}
-	if _, err = w.Write(msg); err != nil {
+	if _, err := w.Write(msg); err != nil {
 		return fmt.Errorf("write: %w", err)
 	}
-	return w.Close()
+	if err := w.Close(); err != nil {
+		return fmt.Errorf("DATA: %w", err)
+	}
+	// A mensagem já foi aceita; falha no QUIT não muda o resultado.
+	_ = client.Quit()
+	return nil
 }
 
+// ─── Modelos ──────────────────────────────────────────────────────────────────
+
+// O html/template escapa os valores conforme o contexto (texto, atributo, URL).
+var modelo = template.Must(template.New("email").Parse(`<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="UTF-8"></head>
+<body style="font-family:sans-serif;max-width:600px;margin:0 auto;padding:24px;color:#333">
+  {{if .CapaURL}}<img src="{{.CapaURL}}" alt="Capa do álbum" style="width:100%;max-height:300px;object-fit:cover;border-radius:8px;margin-bottom:16px">{{end}}
+  <h2 style="color:#222">{{.Titulo}}</h2>
+  <p>{{.Antes}}{{if .Destaque}} <strong>{{.Destaque}}</strong>{{end}}{{.Depois}}</p>
+  <p>{{.Instrucao}}</p>
+  <a href="{{.Link}}" style="display:inline-block;background:{{.Cor}};color:{{.CorTexto}};padding:12px 24px;border-radius:6px;text-decoration:none;font-weight:bold">
+    {{.Botao}}
+  </a>
+  <p style="margin-top:24px;font-size:12px;color:#888">{{.Rodape}}</p>
+</body></html>`))
+
+type conteudo struct {
+	CapaURL, Titulo, Antes, Destaque, Depois, Instrucao, Link, Botao, Rodape string
+	Cor, CorTexto                                                            string // preenchidos em enviar, com a identidade da plataforma
+}
+
+func montar(c conteudo) (string, error) {
+	var buf bytes.Buffer
+	if err := modelo.Execute(&buf, c); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}
+
+func enviar(to, assunto string, c conteudo) error {
+	c.Cor, c.CorTexto = plataforma.Atual(context.Background()).CoresBotao()
+	body, err := montar(c)
+	if err != nil {
+		return err
+	}
+	return send(to, assunto, body)
+}
 
 func EnviarConfirmacaoPedido(toEmail, albumTitulo string, downloadURL string) error {
-	body := fmt.Sprintf(`<!DOCTYPE html>
-<html><head><meta charset="UTF-8"></head>
-<body style="font-family:sans-serif;max-width:600px;margin:0 auto;padding:24px;color:#333">
-  <h2 style="color:#7c3aed">Pedido confirmado!</h2>
-  <p>Seu pedido de fotos do álbum <strong>%s</strong> foi confirmado.</p>
-  <p>Clique no botão abaixo para acessar e baixar suas fotos originais:</p>
-  <a href="%s" style="display:inline-block;background:#7c3aed;color:#fff;padding:12px 24px;border-radius:6px;text-decoration:none;font-weight:bold">
-    Baixar fotos
-  </a>
-  <p style="margin-top:24px;font-size:12px;color:#888">Os links de download expiram em 24 horas.</p>
-</body></html>`, albumTitulo, downloadURL)
-	return send(toEmail, "Pedido confirmado: "+albumTitulo, body)
+	return enviar(toEmail, "Pedido confirmado: "+albumTitulo, conteudo{
+		Titulo:    "Pedido confirmado!",
+		Antes:     "Seu pedido de fotos foi confirmado. Álbum:",
+		Destaque:  albumTitulo,
+		Instrucao: "Clique no botão abaixo para acessar e baixar suas fotos originais:",
+		Link:      downloadURL,
+		Botao:     "Baixar fotos",
+		Rodape:    "Entre com a conta usada na compra para acessar o pedido.",
+	})
 }
 
 func EnviarConviteAlbum(toEmail, albumTitulo, token, capaURL string) error {
-	appURL := os.Getenv("APP_URL")
-	if appURL == "" {
-		appURL = "http://localhost:5173"
-	}
-	link := fmt.Sprintf("%s/accept-invite?token=%s", appURL, token)
+	return enviar(toEmail, "Convite para o álbum: "+albumTitulo, conteudo{
+		CapaURL:   capaURL,
+		Titulo:    "Você foi convidado!",
+		Antes:     "Você recebeu um convite para visualizar o álbum",
+		Destaque:  albumTitulo,
+		Depois:    ".",
+		Instrucao: "Clique no botão abaixo para entrar ou criar sua conta e acessar o álbum:",
+		Link:      LinkConvite(token),
+		Botao:     "Acessar álbum",
+		Rodape:    "Este link expira em 7 dias.",
+	})
+}
 
-	capaHTML := ""
-	if capaURL != "" {
-		capaHTML = fmt.Sprintf(`<img src="%s" alt="Capa do álbum" style="width:100%%;max-height:300px;object-fit:cover;border-radius:8px;margin-bottom:16px">`, capaURL)
-	}
-
-	body := fmt.Sprintf(`<!DOCTYPE html>
-<html>
-<head><meta charset="UTF-8"></head>
-<body style="font-family:sans-serif;max-width:600px;margin:0 auto;padding:24px;color:#333">
-  %s
-  <h2 style="color:#7c3aed">Você foi convidado!</h2>
-  <p>Você recebeu um convite para visualizar o álbum <strong>%s</strong>.</p>
-  <p>Clique no botão abaixo para criar sua conta e acessar o álbum:</p>
-  <a href="%s"
-     style="display:inline-block;background:#7c3aed;color:#fff;padding:12px 24px;border-radius:6px;text-decoration:none;font-weight:bold">
-    Acessar álbum
-  </a>
-  <p style="margin-top:24px;font-size:12px;color:#888">Este link expira em 7 dias.</p>
-</body>
-</html>`, capaHTML, albumTitulo, link)
-
-	return send(toEmail, "Convite para o álbum: "+albumTitulo, body)
+func EnviarRedefinicaoSenha(toEmail, token string) error {
+	nome := plataforma.Atual(context.Background()).Nome
+	return enviar(toEmail, "Redefinição de senha — "+nome, conteudo{
+		Titulo:    "Criar uma nova senha",
+		Antes:     "Recebemos um pedido para redefinir a senha da sua conta em " + nome + ".",
+		Instrucao: "Clique no botão abaixo para escolher uma nova senha:",
+		Link:      appURL() + "/reset-password?token=" + url.QueryEscape(token),
+		Botao:     "Redefinir senha",
+		Rodape:    "O link vale por 30 minutos e só pode ser usado uma vez. Se você não fez este pedido, ignore este e-mail.",
+	})
 }

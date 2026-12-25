@@ -1,52 +1,64 @@
 import { useEffect, useRef } from 'react'
 import type { FotoPublica } from '@/types'
 
-export interface WsEvent {
-  type: 'new_photo'
-  data: FotoPublica
+type WsEvent =
+  | { type: 'new_photo'; data: FotoPublica }
+  | { type: 'photo_removed'; data: { id: number } }
+
+interface Eventos {
+  onNewPhoto: (foto: FotoPublica) => void
+  onPhotoRemoved: (id: number) => void
+  /** A conexão caiu e voltou: eventos podem ter se perdido no intervalo. */
+  onReconnect: () => void
 }
 
-export function useAlbumSocket(albumId: number, onNewPhoto: (foto: FotoPublica) => void) {
-  const onNewPhotoRef = useRef(onNewPhoto)
-  onNewPhotoRef.current = onNewPhoto
+const MAX_FALHAS = 8
+
+/** Recebe ao vivo as fotos adicionadas e removidas de um álbum. */
+export function useAlbumSocket(albumId: number, ativo: boolean, eventos: Eventos) {
+  const ref = useRef(eventos)
+  ref.current = eventos
 
   useEffect(() => {
-    // Só conecta se houver sessão; o cookie httpOnly é enviado automaticamente
-    // no handshake do WebSocket (mesma origem), sem token na URL.
-    if (!sessionStorage.getItem('user')) return
+    // O cookie httpOnly é enviado automaticamente no handshake (mesma origem);
+    // sem sessão, o servidor recusa a conexão.
+    if (!ativo) return
 
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
     const url = `${protocol}//${location.host}/ws/albums/${albumId}`
+    let ws: WebSocket
+    let timer: number | undefined
+    let encerrado = false
+    let jaConectou = false
+    let falhas = 0
 
-    let ws: WebSocket | null = new WebSocket(url)
-    let dead = false
-
-    ws.onopen = () => {
-      // connected
-    }
-
-    ws.onmessage = (e) => {
-      try {
-        const event: WsEvent = JSON.parse(e.data)
-        if (event.type === 'new_photo') {
-          onNewPhotoRef.current(event.data)
+    const conectar = () => {
+      ws = new WebSocket(url)
+      ws.onopen = () => {
+        falhas = 0
+        if (jaConectou) ref.current.onReconnect()
+        jaConectou = true
+      }
+      ws.onmessage = (e) => {
+        try {
+          const event: WsEvent = JSON.parse(e.data)
+          if (event.type === 'new_photo') ref.current.onNewPhoto(event.data)
+          else if (event.type === 'photo_removed') ref.current.onPhotoRemoved(event.data.id)
+        } catch {
+          // mensagem malformada: ignora
         }
-      } catch {
-        // ignore malformed messages
+      }
+      ws.onclose = () => {
+        if (encerrado || ++falhas > MAX_FALHAS) return
+        timer = window.setTimeout(conectar, Math.min(30_000, 1000 * 2 ** (falhas - 1)))
       }
     }
-
-    ws.onerror = () => {
-      if (!dead) console.warn('[WS] album socket error')
-    }
-
-    ws.onclose = () => {
-      ws = null
-    }
+    conectar()
 
     return () => {
-      dead = true
-      ws?.close()
+      encerrado = true
+      window.clearTimeout(timer)
+      ws.close()
     }
-  }, [albumId])
+  }, [albumId, ativo])
 }

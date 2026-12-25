@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 
@@ -41,14 +40,22 @@ func UpdateProfile(w http.ResponseWriter, r *http.Request) {
 	userID := r.Context().Value(middleware.UserIDKey).(int64)
 
 	var body struct {
-		Bio string `json:"bio"`
+		Bio *string `json:"bio"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeError(w, http.StatusBadRequest, "corpo inválido")
+	if !lerJSON(w, r, &body) {
+		return
+	}
+	if body.Bio == nil {
+		writeError(w, http.StatusBadRequest, "informe a bio")
+		return
+	}
+	bio, err := validarTexto("bio", *body.Bio, maxBioLen, false)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	if err := db.GetQueries().AtualizarBioFotografo(r.Context(), userID, body.Bio); err != nil {
+	if err := db.GetQueries().AtualizarBioFotografo(r.Context(), userID, bio); err != nil {
 		writeError(w, http.StatusInternalServerError, "erro ao atualizar perfil")
 		return
 	}
@@ -66,9 +73,8 @@ func UploadProfilePhoto(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	img, _, err := imgutil.Decode(data)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "formato de imagem inválido")
+	img, ok := decodificarImagem(w, data)
+	if !ok {
 		return
 	}
 

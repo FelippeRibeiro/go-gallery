@@ -1,9 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { ChevronLeft, ChevronRight, Loader2, X, ZoomIn, ZoomOut } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import * as Dialog from '@radix-ui/react-dialog'
+import { ChevronLeft, ChevronRight, ImageOff, Loader2, X, ZoomIn, ZoomOut } from 'lucide-react'
+import { cn } from '@/lib/utils'
 
 export interface LightboxPhoto {
   id: number
   url: string
+  /** Descrição da foto; sem ela, usa "Foto X de Y". */
+  alt?: string
 }
 
 interface Props {
@@ -12,305 +16,246 @@ interface Props {
   onClose: () => void
 }
 
+interface Transform { scale: number; x: number; y: number }
+
+const MAX_SCALE = 6
+const RESET: Transform = { scale: 1, x: 0, y: 0 }
+
+/** Muda a escala mantendo fixo o ponto (cx, cy), medido a partir do centro. */
+function zoomAt(t: Transform, scale: number, cx = 0, cy = 0): Transform {
+  const next = Math.max(1, Math.min(MAX_SCALE, scale))
+  if (next === 1) return RESET
+  const k = next / t.scale
+  return { scale: next, x: cx - k * (cx - t.x), y: cy - k * (cy - t.y) }
+}
+
+const controlClass =
+  'flex h-11 w-11 items-center justify-center rounded-full bg-black/60 text-white transition-colors hover:bg-black/90 aria-disabled:cursor-default aria-disabled:opacity-30'
+
 export default function Lightbox({ photos, initialIndex, onClose }: Props) {
   const [index, setIndex] = useState(initialIndex)
-  const [scale, setScale] = useState(1)
-  const [offset, setOffset] = useState({ x: 0, y: 0 })
+  const [transform, setTransform] = useState<Transform>(RESET)
   const [dragging, setDragging] = useState(false)
   // id da última foto carregada — comparar com a atual evita resetar via effect
   const [loadedId, setLoadedId] = useState<number | null>(null)
+  const [failedId, setFailedId] = useState<number | null>(null)
+  // Quem tinha o foco ao abrir, para devolvê-lo ao fechar
+  const [opener] = useState(() => document.activeElement as HTMLElement | null)
+  // Em estado, e não em ref: o portal só monta a área depois do primeiro effect
+  const [area, setArea] = useState<HTMLDivElement | null>(null)
 
-  const containerRef = useRef<HTMLDivElement>(null)
   const dragRef = useRef<{ sx: number; sy: number; ox: number; oy: number } | null>(null)
-  // Touch state for pinch-zoom and swipe
-  const touchRef = useRef<{
-    touches: { id: number; x: number; y: number }[]
-    pinchDist: number | null
-    swipeStartX: number
-  }>({ touches: [], pinchDist: null, swipeStartX: 0 })
+  const touchRef = useRef({ pinchDist: 0, startX: 0, startY: 0, multi: false })
 
+  const { scale } = transform
+  const total = photos.length
   const photo = photos[index]
   const canPrev = index > 0
-  const canNext = index < photos.length - 1
+  const canNext = index < total - 1
 
-  const resetTransform = () => { setScale(1); setOffset({ x: 0, y: 0 }) }
-  const goTo = (i: number) => { setIndex(i); resetTransform() }
+  const goTo = (i: number) => {
+    if (i < 0 || i >= total) return
+    setIndex(i)
+    setTransform(RESET)
+  }
+  const zoomBy = (delta: number) => setTransform((t) => zoomAt(t, t.scale + delta))
 
-  // Lock body scroll
-  useEffect(() => {
-    const prev = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
-    return () => { document.body.style.overflow = prev }
-  }, [])
+  // Posição do ponteiro em relação ao centro da área
+  const fromCenter = (x: number, y: number): [number, number] => {
+    const r = area?.getBoundingClientRect()
+    return r ? [x - r.left - r.width / 2, y - r.top - r.height / 2] : [0, 0]
+  }
 
-  // Keyboard
   useEffect(() => {
     const handle = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-      if (e.key === 'ArrowLeft' && canPrev) goTo(index - 1)
-      if (e.key === 'ArrowRight' && canNext) goTo(index + 1)
-      if (e.key === '+' || e.key === '=') setScale(s => Math.min(6, s + 0.5))
-      if (e.key === '-') setScale(s => { const n = Math.max(1, s - 0.5); if (n === 1) resetTransform(); return n })
+      if (e.ctrlKey || e.metaKey || e.altKey) return
+      if (e.key === 'ArrowLeft') goTo(index - 1)
+      else if (e.key === 'ArrowRight') goTo(index + 1)
+      else if (e.key === 'Home') goTo(0)
+      else if (e.key === 'End') goTo(total - 1)
+      else if (e.key === '+' || e.key === '=') zoomBy(0.5)
+      else if (e.key === '-') zoomBy(-0.5)
+      else return
+      e.preventDefault()
     }
     window.addEventListener('keydown', handle)
     return () => window.removeEventListener('keydown', handle)
-  }, [index, canPrev, canNext])
+  }, [index, total])
 
-  // Wheel zoom toward cursor
-  const onWheel = useCallback((e: WheelEvent) => {
-    e.preventDefault()
-    const el = containerRef.current
-    if (!el) return
-
-    const rect = el.getBoundingClientRect()
-    // Cursor position relative to element center
-    const cx = e.clientX - rect.left - rect.width / 2
-    const cy = e.clientY - rect.top - rect.height / 2
-
-    setScale(prevScale => {
-      const factor = e.deltaY < 0 ? 1.12 : 0.89
-      const newScale = Math.max(1, Math.min(6, prevScale * factor))
-
-      if (newScale === 1) {
-        setOffset({ x: 0, y: 0 })
-        return 1
-      }
-
-      // Keep the image point under the cursor fixed
-      // Point in image-space: p = (cursor - offset) / prevScale
-      // After zoom: offset_new = cursor - newScale * p
-      setOffset(prev => ({
-        x: cx - (newScale / prevScale) * (cx - prev.x),
-        y: cy - (newScale / prevScale) * (cy - prev.y),
-      }))
-      return newScale
-    })
-  }, [])
-
+  // Deixa as fotos vizinhas no cache para a troca ser imediata
+  const prevUrl = photos[index - 1]?.url
+  const nextUrl = photos[index + 1]?.url
   useEffect(() => {
-    const el = containerRef.current
-    if (!el) return
-    el.addEventListener('wheel', onWheel, { passive: false })
-    return () => el.removeEventListener('wheel', onWheel)
-  }, [onWheel])
+    for (const url of [nextUrl, prevUrl]) if (url) new Image().src = url
+  }, [prevUrl, nextUrl])
 
-  // ── Mouse drag ───────────────────────────────────────────────────────────────
-  const onMouseDown = (e: React.MouseEvent) => {
-    if (scale <= 1) return
-    e.preventDefault()
-    setDragging(true)
-    dragRef.current = { sx: e.clientX, sy: e.clientY, ox: offset.x, oy: offset.y }
-  }
-
-  const onMouseMove = (e: React.MouseEvent) => {
-    if (!dragging || !dragRef.current) return
-    setOffset({
-      x: dragRef.current.ox + (e.clientX - dragRef.current.sx),
-      y: dragRef.current.oy + (e.clientY - dragRef.current.sy),
-    })
-  }
-
-  const stopDrag = () => { setDragging(false); dragRef.current = null }
-
-  const onDoubleClick = (e: React.MouseEvent) => {
-    const el = containerRef.current
-    if (!el) return
-    const rect = el.getBoundingClientRect()
-    const cx = e.clientX - rect.left - rect.width / 2
-    const cy = e.clientY - rect.top - rect.height / 2
-
-    if (scale > 1) {
-      resetTransform()
-    } else {
-      const newScale = 2.5
-      setScale(newScale)
-      // Zoom toward double-click point
-      setOffset({ x: cx * (1 - newScale), y: cy * (1 - newScale) })
+  // onWheel do React é passivo e não permite preventDefault
+  useEffect(() => {
+    if (!area) return
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault()
+      const [cx, cy] = fromCenter(e.clientX, e.clientY)
+      setTransform((t) => zoomAt(t, t.scale * (e.deltaY < 0 ? 1.12 : 0.89), cx, cy))
     }
-  }
+    area.addEventListener('wheel', onWheel, { passive: false })
+    return () => area.removeEventListener('wheel', onWheel)
+  }, [area])
 
-  // ── Touch handlers ───────────────────────────────────────────────────────────
+  // ── Arrastar a foto ampliada ─────────────────────────────────────────────────
+  const startDrag = (x: number, y: number) => {
+    dragRef.current = { sx: x, sy: y, ox: transform.x, oy: transform.y }
+    setDragging(true)
+  }
+  const moveDrag = (x: number, y: number) => {
+    const d = dragRef.current
+    if (d) setTransform((t) => ({ ...t, x: d.ox + x - d.sx, y: d.oy + y - d.sy }))
+  }
+  const stopDrag = () => { dragRef.current = null; setDragging(false) }
+
+  // ── Toque: deslizar troca de foto, pinça amplia ──────────────────────────────
+  const pinch = (touches: React.TouchList) => ({
+    dist: Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY),
+    center: fromCenter((touches[0].clientX + touches[1].clientX) / 2, (touches[0].clientY + touches[1].clientY) / 2),
+  })
+
   const onTouchStart = (e: React.TouchEvent) => {
     const t = touchRef.current
-    t.touches = Array.from(e.touches).map(x => ({ id: x.identifier, x: x.clientX, y: x.clientY }))
-    if (t.touches.length === 1) {
-      t.swipeStartX = t.touches[0].x
-      if (scale > 1) {
-        dragRef.current = { sx: t.touches[0].x, sy: t.touches[0].y, ox: offset.x, oy: offset.y }
-      }
-      t.pinchDist = null
-    }
-    if (t.touches.length === 2) {
-      const dx = t.touches[0].x - t.touches[1].x
-      const dy = t.touches[0].y - t.touches[1].y
-      t.pinchDist = Math.hypot(dx, dy)
-      dragRef.current = null
+    if (e.touches.length === 1) {
+      const { clientX, clientY } = e.touches[0]
+      Object.assign(t, { startX: clientX, startY: clientY, multi: false })
+      if (scale > 1) startDrag(clientX, clientY)
+    } else if (e.touches.length === 2) {
+      stopDrag()
+      t.multi = true
+      t.pinchDist = pinch(e.touches).dist
     }
   }
 
   const onTouchMove = (e: React.TouchEvent) => {
-    e.preventDefault()
     const t = touchRef.current
-    const touches = Array.from(e.touches)
-
-    if (touches.length === 1 && scale > 1 && dragRef.current) {
-      const touch = touches[0]
-      setOffset({
-        x: dragRef.current.ox + (touch.clientX - dragRef.current.sx),
-        y: dragRef.current.oy + (touch.clientY - dragRef.current.sy),
-      })
-    }
-
-    if (touches.length === 2 && t.pinchDist !== null) {
-      const dx = touches[0].clientX - touches[1].clientX
-      const dy = touches[0].clientY - touches[1].clientY
-      const newDist = Math.hypot(dx, dy)
-      const factor = newDist / t.pinchDist
-      t.pinchDist = newDist
-
-      // Pinch center
-      const el = containerRef.current
-      if (el) {
-        const rect = el.getBoundingClientRect()
-        const cx = (touches[0].clientX + touches[1].clientX) / 2 - rect.left - rect.width / 2
-        const cy = (touches[0].clientY + touches[1].clientY) / 2 - rect.top - rect.height / 2
-
-        setScale(prev => {
-          const newScale = Math.max(1, Math.min(6, prev * factor))
-          if (newScale === 1) { setOffset({ x: 0, y: 0 }); return 1 }
-          setOffset(o => ({
-            x: cx - (newScale / prev) * (cx - o.x),
-            y: cy - (newScale / prev) * (cy - o.y),
-          }))
-          return newScale
-        })
-      }
+    if (e.touches.length === 1) {
+      moveDrag(e.touches[0].clientX, e.touches[0].clientY)
+    } else if (e.touches.length === 2 && t.pinchDist > 0) {
+      const { dist, center } = pinch(e.touches)
+      const factor = dist / t.pinchDist
+      t.pinchDist = dist
+      setTransform((prev) => zoomAt(prev, prev.scale * factor, ...center))
     }
   }
 
   const onTouchEnd = (e: React.TouchEvent) => {
     const t = touchRef.current
-    const remaining = Array.from(e.touches).length
-    if (remaining === 0 && t.touches.length === 1 && scale <= 1) {
-      // Swipe navigation
-      const dx = e.changedTouches[0].clientX - t.swipeStartX
-      if (Math.abs(dx) > 60) {
-        if (dx > 0 && canPrev) goTo(index - 1)
-        if (dx < 0 && canNext) goTo(index + 1)
-      }
-    }
-    t.touches = []
-    t.pinchDist = null
-    dragRef.current = null
+    stopDrag()
+    if (e.touches.length > 0 || t.multi || scale > 1) return
+    const dx = e.changedTouches[0].clientX - t.startX
+    const dy = e.changedTouches[0].clientY - t.startY
+    if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) goTo(index + (dx < 0 ? 1 : -1))
   }
 
+  if (!photo) return null
+
   return (
-    <div className="fixed inset-0 z-50 bg-black flex items-center justify-center select-none">
-      {/* Close button */}
-      <button
-        onClick={onClose}
-        className="absolute top-4 right-4 z-20 rounded-full bg-white/10 hover:bg-white/20 p-2 text-white/70 hover:text-white transition-colors"
-      >
-        <X className="h-5 w-5" />
-      </button>
-
-      {/* Image area */}
-      <div
-        ref={containerRef}
-        className="absolute inset-0 flex items-center justify-center overflow-hidden"
-        onMouseDown={onMouseDown}
-        onMouseMove={onMouseMove}
-        onMouseUp={stopDrag}
-        onMouseLeave={stopDrag}
-        onDoubleClick={onDoubleClick}
-        onTouchStart={onTouchStart}
-        onTouchMove={onTouchMove}
-        onTouchEnd={onTouchEnd}
-        style={{ cursor: scale > 1 ? (dragging ? 'grabbing' : 'grab') : 'zoom-in' }}
-        onClick={(e) => { if (e.target === e.currentTarget && scale === 1) onClose() }}
-      >
-        {loadedId !== photo.id && (
-          <Loader2 className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 h-8 w-8 animate-spin text-white/50 pointer-events-none" />
-        )}
-        <img
-          key={photo.id}
-          src={photo.url}
-          alt={`Foto ${photo.id}`}
-          ref={(img) => { if (img?.complete && img.naturalWidth > 0) setLoadedId(photo.id) }}
-          onLoad={() => setLoadedId(photo.id)}
-          className="max-w-full max-h-full object-contain pointer-events-none"
-          style={{
-            transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})`,
-            transformOrigin: 'center center',
-            transition: dragging ? 'none' : 'transform 0.08s ease-out',
-          }}
-          draggable={false}
-        />
-      </div>
-
-      {/* Prev / Next */}
-      {canPrev && (
-        <button
-          onClick={() => goTo(index - 1)}
-          className="absolute left-3 top-1/2 -translate-y-1/2 z-20 rounded-full bg-white/10 hover:bg-white/20 p-3 text-white/70 hover:text-white transition-colors"
+    <Dialog.Root open onOpenChange={(open) => { if (!open) onClose() }}>
+      <Dialog.Portal>
+        <Dialog.Content
+          aria-describedby={undefined}
+          onOpenAutoFocus={(e) => { e.preventDefault(); (e.currentTarget as HTMLElement).focus() }}
+          onCloseAutoFocus={(e) => { e.preventDefault(); opener?.focus() }}
+          className="fixed inset-0 z-[60] select-none bg-black outline-none"
         >
-          <ChevronLeft className="h-6 w-6" />
-        </button>
-      )}
-      {canNext && (
-        <button
-          onClick={() => goTo(index + 1)}
-          className="absolute right-3 top-1/2 -translate-y-1/2 z-20 rounded-full bg-white/10 hover:bg-white/20 p-3 text-white/70 hover:text-white transition-colors"
-        >
-          <ChevronRight className="h-6 w-6" />
-        </button>
-      )}
+          <Dialog.Title className="sr-only">Visualizador de fotos</Dialog.Title>
 
-      {/* Bottom bar */}
-      <div className="absolute bottom-5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-3 rounded-full bg-black/60 backdrop-blur-sm px-4 py-2 text-sm">
-        <button
-          onClick={() => setScale(s => { const n = Math.max(1, +(s - 0.5).toFixed(1)); if (n === 1) resetTransform(); return n })}
-          disabled={scale <= 1}
-          className="text-white/60 hover:text-white disabled:opacity-30 transition-colors"
-        >
-          <ZoomOut className="h-4 w-4" />
-        </button>
+          <div
+            ref={setArea}
+            className="absolute inset-0 flex touch-none items-center justify-center overflow-hidden"
+            style={{ cursor: scale > 1 ? (dragging ? 'grabbing' : 'grab') : 'zoom-in' }}
+            onMouseDown={(e) => { if (scale > 1) { e.preventDefault(); startDrag(e.clientX, e.clientY) } }}
+            onMouseMove={(e) => moveDrag(e.clientX, e.clientY)}
+            onMouseUp={stopDrag}
+            onMouseLeave={stopDrag}
+            onDoubleClick={(e) => {
+              const [cx, cy] = fromCenter(e.clientX, e.clientY)
+              setTransform((t) => (t.scale > 1 ? RESET : zoomAt(t, 2.5, cx, cy)))
+            }}
+            onTouchStart={onTouchStart}
+            onTouchMove={onTouchMove}
+            onTouchEnd={onTouchEnd}
+            onTouchCancel={stopDrag}
+          >
+            {failedId === photo.id ? (
+              <div role="alert" className="flex flex-col items-center gap-3 text-sm text-white/80">
+                <ImageOff aria-hidden="true" strokeWidth={1.5} className="h-8 w-8" />
+                Não foi possível carregar esta foto.
+              </div>
+            ) : (
+              <>
+                {loadedId !== photo.id && (
+                  <Loader2 aria-hidden="true" className="pointer-events-none absolute left-1/2 top-1/2 -ml-4 -mt-4 h-8 w-8 animate-spin text-white/60" />
+                )}
+                <img
+                  key={photo.id}
+                  src={photo.url}
+                  alt={photo.alt || `Foto ${index + 1} de ${total}`}
+                  ref={(img) => { if (img?.complete && img.naturalWidth > 0) setLoadedId(photo.id) }}
+                  onLoad={() => setLoadedId(photo.id)}
+                  onError={() => setFailedId(photo.id)}
+                  className="pointer-events-none max-h-full max-w-full object-contain"
+                  style={{
+                    transform: `translate(${transform.x}px, ${transform.y}px) scale(${scale})`,
+                    transition: dragging ? 'none' : 'transform 0.08s ease-out',
+                  }}
+                  draggable={false}
+                />
+              </>
+            )}
+          </div>
 
-        <button
-          onClick={resetTransform}
-          className="text-white/60 hover:text-white transition-colors tabular-nums min-w-[46px] text-center text-xs"
-        >
-          {Math.round(scale * 100)}%
-        </button>
+          <Dialog.Close aria-label="Fechar" className={cn(controlClass, 'absolute right-3 top-3')}>
+            <X className="h-5 w-5" />
+          </Dialog.Close>
 
-        <button
-          onClick={() => setScale(s => {
-            const newScale = Math.min(6, +(s + 0.5).toFixed(1))
-            if (s === 1) setOffset({ x: 0, y: 0 })
-            return newScale
-          })}
-          disabled={scale >= 6}
-          className="text-white/60 hover:text-white disabled:opacity-30 transition-colors"
-        >
-          <ZoomIn className="h-4 w-4" />
-        </button>
+          {/* Desativados em vez de removidos nas pontas: assim não perdem o foco */}
+          {total > 1 && (
+            <>
+              <button
+                type="button"
+                aria-label="Foto anterior"
+                aria-disabled={!canPrev}
+                onClick={() => goTo(index - 1)}
+                className={cn(controlClass, 'absolute left-3 top-1/2 -translate-y-1/2')}
+              >
+                <ChevronLeft className="h-6 w-6" />
+              </button>
+              <button
+                type="button"
+                aria-label="Próxima foto"
+                aria-disabled={!canNext}
+                onClick={() => goTo(index + 1)}
+                className={cn(controlClass, 'absolute right-3 top-1/2 -translate-y-1/2')}
+              >
+                <ChevronRight className="h-6 w-6" />
+              </button>
+            </>
+          )}
 
-        {photos.length > 1 && (
-          <>
-            <span className="text-white/20 mx-1">|</span>
-            <span className="text-white/50 text-xs tabular-nums">
-              {index + 1} / {photos.length}
-            </span>
-          </>
-        )}
-      </div>
-
-      {/* Hint (only shows briefly) */}
-      {scale === 1 && (
-        <p className="absolute top-4 left-1/2 -translate-x-1/2 z-20 text-white/30 text-xs pointer-events-none">
-          Scroll para zoom · Duplo clique para ampliar · ← → navegar
-        </p>
-      )}
-    </div>
+          <div className="absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center whitespace-nowrap rounded-full bg-black/70 px-1 text-xs tabular-nums text-white">
+            {total > 1 && (
+              <span aria-live="polite" className="border-r border-white/20 px-4">
+                <span className="sr-only">Foto </span>{index + 1} de {total}
+              </span>
+            )}
+            <button type="button" aria-label="Reduzir" aria-disabled={scale <= 1} onClick={() => zoomBy(-0.5)} className={cn(controlClass, 'bg-transparent')}>
+              <ZoomOut className="h-4 w-4" />
+            </button>
+            <button type="button" aria-label={`Ampliação ${Math.round(scale * 100)}%, voltar a 100%`} onClick={() => setTransform(RESET)} className="h-11 min-w-12 rounded-full text-center">
+              {Math.round(scale * 100)}%
+            </button>
+            <button type="button" aria-label="Ampliar" aria-disabled={scale >= MAX_SCALE} onClick={() => zoomBy(0.5)} className={cn(controlClass, 'bg-transparent')}>
+              <ZoomIn className="h-4 w-4" />
+            </button>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   )
 }

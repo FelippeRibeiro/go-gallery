@@ -6,8 +6,17 @@ package db
 
 import (
 	"database/sql"
+	"encoding/json"
 	"time"
 )
+
+type AdminAuditorium struct {
+	ID       int64
+	IDAdmin  int64
+	Acao     string
+	Detalhe  string
+	CriadoEm time.Time
+}
 
 type Albun struct {
 	ID                      int64
@@ -22,6 +31,30 @@ type Albun struct {
 	ValorUnitarioFotografia string
 	Publico                 bool
 	CapaUrl                 sql.NullString
+	BuscaFacial             bool
+	PrivadoRosto            bool
+}
+
+type AlbunsExcluido struct {
+	IDAlbum    int64
+	ExcluidoEm time.Time
+}
+
+type Assinatura struct {
+	ID              int64
+	IDUsuario       int64
+	Referencia      string
+	MpPreapprovalID sql.NullString
+	Link            string
+	Status          string
+	Valor           string
+	Cobrancas       int64
+	TotalCobrado    string
+	PagaAte         sql.NullTime
+	AutorizadaEm    sql.NullTime
+	ProximaCobranca sql.NullTime
+	CriadoEm        time.Time
+	ConsultadaEm    time.Time
 }
 
 type ClientesAlbun struct {
@@ -29,6 +62,25 @@ type ClientesAlbun struct {
 	IDCliente int64
 	IDAlbum   int64
 	CriadoEm  time.Time
+}
+
+type Configuracao struct {
+	ID           int16
+	Dados        json.RawMessage
+	AtualizadoEm time.Time
+}
+
+type ContasMp struct {
+	ID           int64
+	IDUsuario    int64
+	MpUserID     string
+	AccessToken  []byte
+	RefreshToken []byte
+	ExpiraEm     time.Time
+	Ativa        bool
+	Erro         string
+	CriadoEm     time.Time
+	AtualizadoEm time.Time
 }
 
 type Convite struct {
@@ -52,6 +104,7 @@ type Fotografia struct {
 	Ativo         bool
 	CriadoEm      time.Time
 	Ordem         int64
+	Tamanho       int64
 }
 
 type FotografosAlbun struct {
@@ -61,16 +114,49 @@ type FotografosAlbun struct {
 	CriadoEm    time.Time
 }
 
-type Pedido struct {
+type MpAutorizaco struct {
+	StateHash string
+	IDUsuario int64
+	Verifier  string
+	ExpiraEm  time.Time
+}
+
+type Pagamento struct {
 	ID             int64
-	IDCliente      int64
-	IDAlbum        int64
+	IDPedido       int64
+	MpPaymentID    string
+	Metodo         string
+	Tipo           string
 	Status         string
-	ValorTotal     string
+	StatusDetalhe  string
+	ValorBruto     string
+	ValorTaxa      sql.NullString
+	ValorLiquido   sql.NullString
+	ValorEstornado string
 	CriadoEm       time.Time
-	MpPreferenceID sql.NullString
-	MpPaymentID    sql.NullString
-	Referencia     sql.NullString
+	AprovadoEm     sql.NullTime
+	EstornadoEm    sql.NullTime
+	ExpiraEm       sql.NullTime
+	AtualizadoEm   time.Time
+}
+
+type Pedido struct {
+	ID                   int64
+	IDCliente            int64
+	IDAlbum              int64
+	Status               string
+	ValorTotal           string
+	CriadoEm             time.Time
+	MpPreferenceID       sql.NullString
+	MpPaymentID          sql.NullString
+	Referencia           sql.NullString
+	PagoEm               sql.NullTime
+	PixTentativa         int64
+	PixExpiraEm          sql.NullTime
+	MpPreferenceExpiraEm sql.NullTime
+	RecebedorDefinido    bool
+	IDContaMp            sql.NullInt64
+	TaxaPlataforma       string
 }
 
 type PedidosFoto struct {
@@ -80,14 +166,62 @@ type PedidosFoto struct {
 	ValorUnitario string
 }
 
+type PedidosSobreposto struct {
+	IDPedido    int64
+	IDFotografo int64
+	Valor       string
+}
+
+type Rosto struct {
+	ID           int64
+	IDFotografia int64
+	Vetor        []byte
+}
+
+type RostosIndexacao struct {
+	IDFotografia int64
+	Tentativas   int64
+	TentadaEm    time.Time
+	IndexadaEm   sql.NullTime
+}
+
+type TokensRedefinicaoSenha struct {
+	ID        int64
+	IDUsuario int64
+	TokenHash string
+	ExpiresAt time.Time
+	CriadoEm  time.Time
+}
+
 type Usuario struct {
-	ID         int64
-	Nome       string
-	Email      string
-	SenhaHash  sql.NullString
-	Ativo      bool
-	CriadoEm   time.Time
-	Tipo       string
-	FotoPerfil sql.NullString
-	Bio        sql.NullString
+	ID                 int64
+	Nome               string
+	Email              string
+	SenhaHash          sql.NullString
+	Ativo              bool
+	CriadoEm           time.Time
+	Tipo               string
+	FotoPerfil         sql.NullString
+	Bio                sql.NullString
+	PremiumCortesiaAte sql.NullTime
+}
+
+type VendasFinanceiro struct {
+	ID             int64
+	IDFotografo    int64
+	IDAlbum        int64
+	AlbumTitulo    string
+	CapaUrl        sql.NullString
+	IDCliente      int64
+	ClienteNome    string
+	ClienteEmail   string
+	Status         string
+	ValorTotal     string
+	CriadoEm       time.Time
+	PagoEm         sql.NullTime
+	DataRef        time.Time
+	Metodo         string
+	ValorTaxa      interface{}
+	ValorLiquido   interface{}
+	ValorEstornado int32
 }

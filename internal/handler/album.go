@@ -2,25 +2,113 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"image/jpeg"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
-	"time"
-
 	"strings"
+	"time"
 
 	"github.com/FelippeRibeiro/go-gallery/internal/db"
 	"github.com/FelippeRibeiro/go-gallery/internal/email"
+	"github.com/FelippeRibeiro/go-gallery/internal/facial"
 	imgproc "github.com/FelippeRibeiro/go-gallery/internal/image"
 	"github.com/FelippeRibeiro/go-gallery/internal/middleware"
+	"github.com/FelippeRibeiro/go-gallery/internal/plataforma"
 	s3client "github.com/FelippeRibeiro/go-gallery/internal/s3"
+	"github.com/FelippeRibeiro/go-gallery/internal/ws"
 	"github.com/google/uuid"
 )
+
+const validadeConvite = 7 * 24 * time.Hour
+
+// Papéis de um usuário em relação a um álbum.
+const (
+	papelDono        = "dono"
+	papelColaborador = "colaborador"
+	papelCliente     = "cliente"
+	papelVisitante   = "visitante"
+)
+
+// papelNoAlbum determina o vínculo do usuário com o álbum. "visitante" significa
+// sem vínculo: só pode ver o álbum se ele for público.
+func papelNoAlbum(ctx context.Context, album db.Albun, userID int64) (string, error) {
+	if album.IDFotografo == userID {
+		return papelDono, nil
+	}
+	queries := db.GetQueries()
+	colabora, err := queries.VerificarFotografoAlbum(ctx, userID, album.ID)
+	if err != nil {
+		return "", err
+	}
+	if colabora {
+		return papelColaborador, nil
+	}
+	cliente, err := queries.VerificarAcessoClienteAlbum(ctx, userID, album.ID)
+	if err != nil {
+		return "", err
+	}
+	if cliente {
+		return papelCliente, nil
+	}
+	return papelVisitante, nil
+}
+
+// podeEditarFotos informa se o papel dá acesso aos originais e à gestão de fotos.
+func podeEditarFotos(papel string) bool { return papel == papelDono || papel == papelColaborador }
+
+// albumEPapel carrega o álbum da rota e o papel do usuário logado. Quem não tem
+// vínculo com um álbum privado recebe 403. Em caso de erro já responde ao
+// cliente e devolve false.
+func albumEPapel(w http.ResponseWriter, r *http.Request) (db.Albun, string, bool) {
+	albumID, err := parseAlbumID(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "id inválido")
+		return db.Albun{}, "", false
+	}
+	userID := r.Context().Value(middleware.UserIDKey).(int64)
+	album, err := db.GetQueries().ObterAlbumPorID(r.Context(), albumID)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "álbum não encontrado")
+		return db.Albun{}, "", false
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao buscar álbum")
+		return db.Albun{}, "", false
+	}
+	papel, err := papelNoAlbum(r.Context(), album, userID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao verificar acesso")
+		return db.Albun{}, "", false
+	}
+	// Visitante só entra em álbum público ou liberado por rosto (este mostra o
+	// portão de reconhecimento; as fotos só saem no unlock).
+	if papel == papelVisitante && !album.Publico && !album.PrivadoRosto {
+		writeError(w, http.StatusForbidden, "acesso negado")
+		return db.Albun{}, "", false
+	}
+	return album, papel, true
+}
+
+// bloqueadoPorRosto informa se este papel precisa passar pelo portão de rosto
+// antes de ver as fotos. Dono e colaboradores enxergam tudo.
+func bloqueadoPorRosto(album db.Albun, papel string) bool {
+	return album.PrivadoRosto && !podeEditarFotos(papel)
+}
+
+// albumParaEditarFotos é o albumEPapel restrito a dono e colaboradores.
+func albumParaEditarFotos(w http.ResponseWriter, r *http.Request) (db.Albun, string, bool) {
+	album, papel, ok := albumEPapel(w, r)
+	if ok && !podeEditarFotos(papel) {
+		writeError(w, http.StatusForbidden, "acesso negado")
+		return db.Albun{}, "", false
+	}
+	return album, papel, ok
+}
 
 // GET /api/albums
 func ListAlbums(w http.ResponseWriter, r *http.Request) {
@@ -28,28 +116,25 @@ func ListAlbums(w http.ResponseWriter, r *http.Request) {
 	tipo, _ := r.Context().Value(middleware.UserTipoKey).(string)
 
 	queries := db.GetQueries()
-	var albums []db.Albun
+	albums := []db.Albun{}
 
-	switch tipo {
-	case "cliente":
-		albums, _ = queries.ListarAlbunsPorCliente(r.Context(), userID)
-	default:
-		own, _ := queries.ListarAlbunsPorFotografo(r.Context(), userID)
-		collab, _ := queries.ListarAlbunsColaborador(r.Context(), userID)
-		seen := make(map[int64]bool)
-		for _, a := range own {
-			seen[a.ID] = true
-			albums = append(albums, a)
+	consultas := []func(context.Context, int64) ([]db.Albun, error){queries.ListarAlbunsPorFotografo, queries.ListarAlbunsColaborador, queries.ListarAlbunsPorCliente}
+	if tipo == "cliente" {
+		consultas = []func(context.Context, int64) ([]db.Albun, error){queries.ListarAlbunsPorCliente}
+	}
+	seen := make(map[int64]bool)
+	for _, consulta := range consultas {
+		lista, err := consulta(r.Context(), userID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "erro ao listar álbuns")
+			return
 		}
-		for _, a := range collab {
+		for _, a := range lista {
 			if !seen[a.ID] {
+				seen[a.ID] = true
 				albums = append(albums, a)
 			}
 		}
-	}
-
-	if albums == nil {
-		albums = []db.Albun{}
 	}
 
 	search := strings.ToLower(r.URL.Query().Get("search"))
@@ -66,53 +151,119 @@ func ListAlbums(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, comURLAlbuns(albums))
 }
 
-// POST /api/albums
+// dadosAlbum são os campos enviados na criação e na edição; ausentes ficam nil.
+type dadosAlbum struct {
+	Titulo                  *string `json:"titulo"`
+	Descricao               *string `json:"descricao"`
+	DataEvento              *string `json:"data_evento"`
+	Lote                    *bool   `json:"lote"`
+	Publico                 bool    `json:"publico"` // só na criação; depois, PATCH /visibility
+	BuscaFacial             *bool   `json:"busca_facial"`
+	PrivadoRosto            *bool   `json:"privado_rosto"`
+	ValorAlbum              *string `json:"valor_album"`
+	ValorUnitarioFotografia *string `json:"valor_unitario_fotografia"`
+}
+
+// validar confere e normaliza os campos presentes.
+func (d dadosAlbum) validar() (e db.EdicaoAlbum, err error) {
+	e.Lote = d.Lote
+	e.BuscaFacial = d.BuscaFacial
+	e.PrivadoRosto = d.PrivadoRosto
+	if d.Titulo != nil {
+		v, err := validarTexto("título", *d.Titulo, maxTituloLen, true)
+		if err != nil {
+			return e, err
+		}
+		e.Titulo = &v
+	}
+	if d.Descricao != nil {
+		v, err := validarTexto("descrição", *d.Descricao, maxDescricaoLen, false)
+		if err != nil {
+			return e, err
+		}
+		e.Descricao = &v
+	}
+	if d.DataEvento != nil {
+		v, err := validarDataEvento(*d.DataEvento)
+		if err != nil {
+			return e, err
+		}
+		e.DataEvento = &v
+	}
+	if d.ValorAlbum != nil {
+		v, err := validarPreco(*d.ValorAlbum)
+		if err != nil {
+			return e, err
+		}
+		e.ValorAlbum = &v
+	}
+	if d.ValorUnitarioFotografia != nil {
+		v, err := validarPreco(*d.ValorUnitarioFotografia)
+		if err != nil {
+			return e, err
+		}
+		e.ValorUnitarioFotografia = &v
+	}
+	return e, nil
+}
+
+func valorOu[T any](p *T, padrao T) T {
+	if p == nil {
+		return padrao
+	}
+	return *p
+}
+
+// POST /api/albums — somente fotógrafos
 func CreateAlbum(w http.ResponseWriter, r *http.Request) {
 	userID := r.Context().Value(middleware.UserIDKey).(int64)
 
-	var req struct {
-		Titulo                  string `json:"titulo"`
-		Descricao               string `json:"descricao"`
-		DataEvento              string `json:"data_evento"`
-		Lote                    bool   `json:"lote"`
-		Publico                 bool   `json:"publico"`
-		ValorAlbum              string `json:"valor_album"`
-		ValorUnitarioFotografia string `json:"valor_unitario_fotografia"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "corpo inválido")
+	var req dadosAlbum
+	if !lerJSON(w, r, &req) {
 		return
 	}
-	if req.Titulo == "" || req.DataEvento == "" {
+
+	queries := db.GetQueries()
+	usuario, err := queries.ObterUsuarioPorID(r.Context(), userID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao buscar usuário")
+		return
+	}
+	if usuario.Tipo != "fotografo" && usuario.Tipo != "admin" {
+		writeError(w, http.StatusForbidden, "apenas fotógrafos podem criar álbuns")
+		return
+	}
+
+	if req.Titulo == nil || req.DataEvento == nil {
 		writeError(w, http.StatusBadRequest, "titulo e data_evento são obrigatórios")
 		return
 	}
-
-	dataEvento, err := time.Parse("2006-01-02", req.DataEvento)
+	dados, err := req.validar()
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "data_evento inválida, use o formato AAAA-MM-DD")
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	valorAlbum := req.ValorAlbum
-	if valorAlbum == "" {
-		valorAlbum = "0.00"
-	}
-	valorUnitario := req.ValorUnitarioFotografia
-	if valorUnitario == "" {
-		valorUnitario = "0.00"
-	}
-
-	album, err := db.GetQueries().CriarAlbum(r.Context(), db.CriarAlbumParams{
-		Titulo:                  req.Titulo,
-		Descricao:               sql.NullString{String: req.Descricao, Valid: req.Descricao != ""},
-		DataEvento:              dataEvento,
+	descricao := valorOu(dados.Descricao, "")
+	privadoRosto := valorOu(dados.PrivadoRosto, false)
+	// Álbum liberado por rosto é sempre privado e depende da busca por rosto.
+	publico := req.Publico && !privadoRosto
+	buscaFacial := valorOu(dados.BuscaFacial, true) || privadoRosto
+	album, err := plataforma.CriarAlbum(r.Context(), db.CriarAlbumParams{
+		Titulo:                  *dados.Titulo,
+		Descricao:               sql.NullString{String: descricao, Valid: descricao != ""},
+		DataEvento:              *dados.DataEvento,
 		IDFotografo:             userID,
-		Lote:                    req.Lote,
-		Publico:                 req.Publico,
-		ValorAlbum:              valorAlbum,
-		ValorUnitarioFotografia: valorUnitario,
+		Lote:                    valorOu(dados.Lote, false),
+		Publico:                 publico,
+		BuscaFacial:             buscaFacial,
+		PrivadoRosto:            privadoRosto,
+		ValorAlbum:              valorOu(dados.ValorAlbum, "0.00"),
+		ValorUnitarioFotografia: valorOu(dados.ValorUnitarioFotografia, "0.00"),
 	})
+	if respondeuLimite(w, err) {
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "erro ao criar álbum")
 		return
@@ -120,58 +271,93 @@ func CreateAlbum(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, comURLAlbum(album))
 }
 
-// GET /api/albums/{id}
-func GetAlbum(w http.ResponseWriter, r *http.Request) {
+// PATCH /api/albums/{id} — somente dono. Altera apenas os campos enviados.
+func UpdateAlbum(w http.ResponseWriter, r *http.Request) {
 	albumID, err := parseAlbumID(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "id inválido")
 		return
 	}
-
 	userID := r.Context().Value(middleware.UserIDKey).(int64)
+	if _, err := albumDoFotografo(r, albumID, userID); err != nil {
+		respondAlbumErr(w, err)
+		return
+	}
 
-	queries := db.GetQueries()
-	album, err := queries.ObterAlbumPorID(r.Context(), albumID)
+	var req dadosAlbum
+	if !lerJSON(w, r, &req) {
+		return
+	}
+	dados, err := req.validar()
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "álbum não encontrado")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "erro ao buscar álbum")
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	// Determina o papel do usuário em relação ao álbum
-	papel := "visitante"
-	if album.IDFotografo == userID {
-		papel = "dono"
-	} else if isCollab, _ := queries.VerificarFotografoAlbum(r.Context(), userID, albumID); isCollab {
-		papel = "colaborador"
-	} else if hasAccess, _ := queries.VerificarAcessoClienteAlbum(r.Context(), userID, albumID); hasAccess {
-		papel = "cliente"
+	album, err := db.GetQueries().EditarAlbum(r.Context(), albumID, dados)
+	switch {
+	case errors.Is(err, db.ErrAlbumComPedidos):
+		writeError(w, http.StatusConflict, "a forma de venda não pode mudar porque o álbum já tem pedidos")
+	case errors.Is(err, sql.ErrNoRows):
+		writeError(w, http.StatusNotFound, "álbum não encontrado")
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "erro ao atualizar álbum")
+	default:
+		facial.Avisar() // a busca por rosto pode ter sido ligada ou desligada
+		writeJSON(w, http.StatusOK, comURLAlbum(album))
 	}
+}
 
-	// Sem vínculo com o álbum: só pode visualizar se for público
-	if papel == "visitante" && !album.Publico {
-		writeError(w, http.StatusForbidden, "acesso negado")
+// DELETE /api/albums/{id} — somente dono. O álbum some das listas, mas fotos e
+// pedidos são mantidos: quem comprou continua com acesso aos downloads.
+func DeleteAlbum(w http.ResponseWriter, r *http.Request) {
+	albumID, err := parseAlbumID(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "id inválido")
+		return
+	}
+	userID := r.Context().Value(middleware.UserIDKey).(int64)
+	if _, err := albumDoFotografo(r, albumID, userID); err != nil {
+		respondAlbumErr(w, err)
+		return
+	}
+	if err := db.GetQueries().DesativarAlbum(r.Context(), albumID); err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao excluir álbum")
+		return
+	}
+	facial.Avisar()
+	ws.GetHub().FecharSala(albumID)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// GET /api/albums/{id}
+func GetAlbum(w http.ResponseWriter, r *http.Request) {
+	album, papel, ok := albumEPapel(w, r)
+	if !ok {
+		return
+	}
+	userID := r.Context().Value(middleware.UserIDKey).(int64)
+	queries := db.GetQueries()
+
+	// Álbum liberado por rosto: quem não é dono/colaborador vê só o portão. As
+	// fotos saem no unlock (POST /api/albums/{id}/faces/unlock).
+	if bloqueadoPorRosto(album, papel) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"album": comURLAlbum(album), "fotos": []fotoPublicaDTO{}, "papel": papel,
+			"bloqueado_rosto": true, "venda_disponivel": vendaDisponivel(r.Context(), &album)})
 		return
 	}
 
-	fotos, err := queries.ListarFotografiasPorAlbum(r.Context(), albumID)
-	if err != nil || fotos == nil {
-		fotos = []db.Fotografia{}
+	fotos, err := queries.ListarFotografiasPorAlbum(r.Context(), album.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao listar fotos")
+		return
 	}
 
 	// Dono e colaboradores recebem as URLs originais (url_alta)
-	if papel == "dono" || papel == "colaborador" {
+	if podeEditarFotos(papel) {
 		writeJSON(w, http.StatusOK, map[string]any{"album": comURLAlbum(album), "fotos": comURLFotos(fotos), "papel": papel})
 		return
-	}
-
-	// Clientes e visitantes recebem apenas previews (sem url_alta)
-	fotosPublicas := make([]fotoPublicaDTO, len(fotos))
-	for i, f := range fotos {
-		fotosPublicas[i] = fotoPublicaDTO{ID: f.ID, UrlBaixa: s3client.PublicURL(f.UrlBaixa), CriadoEm: f.CriadoEm}
 	}
 
 	// Controle de compra duplicada — vale para clientes convidados e também
@@ -183,15 +369,22 @@ func GetAlbum(w http.ResponseWriter, r *http.Request) {
 	//     então não há marcação por foto nem recompra.
 	compradas := []int64{}
 	comprado := false
-	if papel == "cliente" || papel == "visitante" {
-		if album.Lote {
-			comprado, _ = queries.ClienteComprouAlbum(r.Context(), userID, albumID)
-		} else if ids, err := queries.ListarFotoIDsCompradas(r.Context(), userID, albumID); err == nil {
+	if album.Lote {
+		comprado, err = queries.ClienteComprouAlbum(r.Context(), userID, album.ID)
+	} else {
+		var ids []int64
+		if ids, err = queries.ListarFotoIDsCompradas(r.Context(), userID, album.ID); ids != nil {
 			compradas = ids
 		}
 	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao verificar compras")
+		return
+	}
 
-	writeJSON(w, http.StatusOK, map[string]any{"album": comURLAlbum(album), "fotos": fotosPublicas, "papel": papel, "compradas": compradas, "comprado": comprado})
+	// Clientes e visitantes recebem apenas previews (sem url_alta)
+	writeJSON(w, http.StatusOK, map[string]any{"album": comURLAlbum(album), "fotos": fotosParaPublico(fotos), "papel": papel, "compradas": compradas, "comprado": comprado,
+		"venda_disponivel": vendaDisponivel(r.Context(), &album)})
 }
 
 // PATCH /api/albums/{id}/visibility  — somente dono
@@ -209,19 +402,38 @@ func UpdateVisibility(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Publico bool `json:"publico"`
+		Publico *bool `json:"publico"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "corpo inválido")
+	if !lerJSON(w, r, &req) {
+		return
+	}
+	if req.Publico == nil {
+		writeError(w, http.StatusBadRequest, "informe se o álbum é público")
 		return
 	}
 
-	updated, err := db.GetQueries().AtualizarPublicoAlbum(r.Context(), albumID, req.Publico)
+	updated, err := db.GetQueries().AtualizarPublicoAlbum(r.Context(), albumID, *req.Publico)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "erro ao atualizar álbum")
 		return
 	}
+	if !*req.Publico {
+		ws.GetHub().FecharSala(albumID)
+	}
 	writeJSON(w, http.StatusOK, comURLAlbum(updated))
+}
+
+// enviarConvite dispara o e-mail em segundo plano.
+func enviarConvite(convite db.Convite, album db.Albun) {
+	capaURL := ""
+	if album.CapaUrl.Valid {
+		capaURL = s3client.PublicURL(album.CapaUrl.String)
+	}
+	go func() {
+		if err := email.EnviarConviteAlbum(convite.Email, album.Titulo, convite.Token, capaURL); err != nil {
+			log.Printf("[WARN] falha ao enviar o convite %d por e-mail: %v", convite.ID, err)
+		}
+	}()
 }
 
 // POST /api/albums/{id}/invite  — convite de cliente, somente dono, somente privado
@@ -248,63 +460,78 @@ func InviteClient(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Email string `json:"email"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Email == "" {
-		writeError(w, http.StatusBadRequest, "email é obrigatório")
+	if !lerJSON(w, r, &req) {
+		return
+	}
+	destino, err := validarEmail(req.Email)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !limiteConvites.permitir(strconv.FormatInt(userID, 10)) {
+		writeError(w, http.StatusTooManyRequests, msgMuitasTentativas)
 		return
 	}
 
-	fotografo, err := queries.ObterUsuarioPorID(r.Context(), userID)
-	if err == nil && fotografo.Email == req.Email {
-		writeError(w, http.StatusBadRequest, "você não pode se convidar para seu próprio álbum")
+	contas, err := queries.ListarUsuariosPorEmail(r.Context(), destino)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao verificar e-mail")
 		return
 	}
-
-	existente, err := queries.ObterUsuarioPorEmail(r.Context(), req.Email)
-	if err == nil {
+	for _, existente := range contas {
+		if existente.ID == userID {
+			writeError(w, http.StatusBadRequest, "você não pode se convidar para seu próprio álbum")
+			return
+		}
 		// Se já é fotógrafo, bloqueia convite de cliente
-		if fmt.Sprintf("%v", existente.Tipo) == "fotografo" {
+		if existente.Tipo == "fotografo" {
 			writeError(w, http.StatusBadRequest, "este e-mail pertence a um fotógrafo — use a opção de convidar fotógrafo")
 			return
 		}
-		temAcesso, _ := queries.VerificarAcessoClienteAlbum(r.Context(), existente.ID, albumID)
+		temAcesso, err := queries.VerificarAcessoClienteAlbum(r.Context(), existente.ID, albumID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "erro ao verificar acesso")
+			return
+		}
 		if temAcesso {
 			writeError(w, http.StatusConflict, "este usuário já tem acesso ao álbum")
 			return
 		}
 	}
 
-	pendente, _ := queries.VerificarConvitePendente(r.Context(), req.Email, albumID)
+	pendente, err := queries.ExisteConvitePendente(r.Context(), destino, albumID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao verificar convites")
+		return
+	}
 	if pendente {
 		writeError(w, http.StatusConflict, "já existe um convite pendente para este e-mail")
 		return
 	}
 
-	token := uuid.New().String()
 	convite, err := queries.CriarConvite(r.Context(), db.CriarConviteParams{
-		Token:     token,
+		Token:     uuid.New().String(),
 		IDAlbum:   albumID,
-		Email:     req.Email,
-		ExpiresAt: time.Now().Add(7 * 24 * time.Hour),
+		Email:     destino,
+		ExpiresAt: time.Now().UTC().Add(validadeConvite),
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "erro ao criar convite")
 		return
 	}
 
-	capaURL := ""
-	if album.CapaUrl.Valid {
-		capaURL = s3client.PublicURL(album.CapaUrl.String)
+	configurado := email.Configurado()
+	if configurado {
+		enviarConvite(convite, album)
 	}
-	go func() {
-		if err := email.EnviarConviteAlbum(req.Email, album.Titulo, token, capaURL); err != nil {
-			fmt.Printf("[WARN] falha ao enviar email para %s: %v\n", req.Email, err)
-		}
-	}()
 
+	// O link só aparece aqui, na criação: a listagem de convites não o devolve.
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"convite_id": convite.ID,
-		"email":      req.Email,
-		"expires_at": convite.ExpiresAt,
+		"convite_id":        convite.ID,
+		"email":             destino,
+		"expires_at":        convite.ExpiresAt,
+		"email_configurado": configurado,
+		"link":              email.LinkConvite(convite.Token),
 	})
 }
 
@@ -325,18 +552,37 @@ func InvitePhotographer(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Email string `json:"email"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Email == "" {
-		writeError(w, http.StatusBadRequest, "email é obrigatório")
+	if !lerJSON(w, r, &req) {
+		return
+	}
+	destino, err := validarEmail(req.Email)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !limiteConvites.permitir(strconv.FormatInt(userID, 10)) {
+		writeError(w, http.StatusTooManyRequests, msgMuitasTentativas)
 		return
 	}
 
 	queries := db.GetQueries()
-	user, err := queries.ObterUsuarioPorEmail(r.Context(), req.Email)
+	contas, err := queries.ListarUsuariosPorEmail(r.Context(), destino)
 	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao buscar fotógrafo")
+		return
+	}
+	if len(contas) == 0 {
 		writeError(w, http.StatusNotFound, "fotógrafo não encontrado — o usuário deve estar cadastrado na plataforma")
 		return
 	}
-	if fmt.Sprintf("%v", user.Tipo) != "fotografo" {
+	user := contas[0]
+	for _, c := range contas {
+		if c.Tipo == "fotografo" {
+			user = c
+			break
+		}
+	}
+	if user.Tipo != "fotografo" {
 		writeError(w, http.StatusBadRequest, "o usuário deve ter cadastro como fotógrafo")
 		return
 	}
@@ -345,25 +591,33 @@ func InvitePhotographer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isCollab, _ := queries.VerificarFotografoAlbum(r.Context(), user.ID, albumID)
-	if isCollab {
+	// Sem linha devolvida, o vínculo já existia (ON CONFLICT DO NOTHING).
+	fa, err := queries.AssociarFotografoAlbum(r.Context(), user.ID, albumID)
+	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusConflict, "este fotógrafo já colabora neste álbum")
 		return
 	}
-
-	fa, err := queries.AssociarFotografoAlbum(r.Context(), user.ID, albumID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "erro ao associar fotógrafo")
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"id":           fa.ID,
-		"id_fotografo": fa.IDFotografo,
-		"nome":         user.Nome,
-		"email":        user.Email,
-		"criado_em":    fa.CriadoEm,
+	// Mesmo formato dos itens de "fotografos" em ListInvites.
+	writeJSON(w, http.StatusCreated, db.FotografoAlbumInfo{
+		ID: fa.ID, IDFotografo: fa.IDFotografo, IDAlbum: fa.IDAlbum,
+		Nome: user.Nome, Email: user.Email, CriadoEm: fa.CriadoEm,
 	})
+}
+
+// conviteDTO é o convite sem o token: ele dá acesso a quem o tiver e só deve
+// chegar à pessoa convidada.
+type conviteDTO struct {
+	ID        int64
+	IDAlbum   int64
+	Email     string
+	ExpiresAt time.Time
+	UsedAt    sql.NullTime
+	CriadoEm  time.Time
 }
 
 // GET /api/albums/{id}/invites  — somente dono
@@ -381,12 +635,17 @@ func ListInvites(w http.ResponseWriter, r *http.Request) {
 	}
 
 	queries := db.GetQueries()
-	convites, _ := queries.ListarConvitesPorAlbum(r.Context(), albumID)
-	fotografos, _ := queries.ListarFotografosAlbum(r.Context(), albumID)
-	clientes, _ := queries.ListarClientesAlbum(r.Context(), albumID)
+	convites, errConvites := queries.ListarConvitesPorAlbum(r.Context(), albumID)
+	fotografos, errFotografos := queries.ListarFotografosAlbum(r.Context(), albumID)
+	clientes, errClientes := queries.ListarClientesAlbum(r.Context(), albumID)
+	if errors.Join(errConvites, errFotografos, errClientes) != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao listar participantes")
+		return
+	}
 
-	if convites == nil {
-		convites = []db.Convite{}
+	semToken := make([]conviteDTO, len(convites))
+	for i, c := range convites {
+		semToken[i] = conviteDTO{ID: c.ID, IDAlbum: c.IDAlbum, Email: c.Email, ExpiresAt: c.ExpiresAt, UsedAt: c.UsedAt, CriadoEm: c.CriadoEm}
 	}
 	if fotografos == nil {
 		fotografos = []db.FotografoAlbumInfo{}
@@ -396,9 +655,10 @@ func ListInvites(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"convites":   convites,
-		"fotografos": fotografos,
-		"clientes":   clientes,
+		"convites":          semToken,
+		"fotografos":        fotografos,
+		"clientes":          clientes,
+		"email_configurado": email.Configurado(),
 	})
 }
 
@@ -451,6 +711,7 @@ func RemovePhotographer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "erro ao remover fotógrafo")
 		return
 	}
+	ws.GetHub().FecharSala(albumID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -477,56 +738,65 @@ func RemoveClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "erro ao remover cliente")
 		return
 	}
+	ws.GetHub().FecharSala(albumID)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// apagarObjetos remove arquivos do S3 mesmo que a requisição já tenha sido
+// cancelada. Falhas só vão para o log: não há o que o usuário possa fazer.
+func apagarObjetos(ctx context.Context, keys ...string) {
+	ctx, cancelar := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancelar()
+	for _, key := range keys {
+		if err := s3client.DeleteObject(ctx, key); err != nil {
+			log.Printf("[WARN] falha ao apagar %s do S3: %v", key, err)
+		}
+	}
 }
 
 // POST /api/albums/{id}/photos  — dono OU colaborador fotógrafo
 func UploadPhoto(w http.ResponseWriter, r *http.Request) {
-	albumID, err := parseAlbumID(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "id inválido")
+	album, _, ok := albumParaEditarFotos(w, r)
+	if !ok {
 		return
 	}
 	userID := r.Context().Value(middleware.UserIDKey).(int64)
-
-	queries := db.GetQueries()
-	album, err := queries.ObterAlbumPorID(r.Context(), albumID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "álbum não encontrado")
-		return
-	}
-	// Must be owner or collaborator
-	if album.IDFotografo != userID {
-		isCollab, _ := queries.VerificarFotografoAlbum(r.Context(), userID, albumID)
-		if !isCollab {
-			writeError(w, http.StatusForbidden, "acesso negado")
-			return
-		}
-	}
 
 	data, contentType, ext, err := readImageForm(w, r)
 	if err != nil {
 		return
 	}
-
-	img, _, err := imgproc.Decode(data)
+	if err := plataforma.ConferirEspaco(r.Context(), album.IDFotografo, int64(len(data))); err != nil {
+		if !respondeuLimite(w, err) {
+			writeError(w, http.StatusInternalServerError, "erro ao verificar o armazenamento")
+		}
+		return
+	}
+	img, ok := decodificarImagem(w, data)
+	if !ok {
+		return
+	}
+	// A marca d'água leva o nome da plataforma (em maiúsculas, como no padrão).
+	marca := strings.ToUpper(strings.TrimSpace(plataforma.Atual(r.Context()).Nome))
+	preview, err := imgproc.GeneratePreview(img, marca)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "arquivo de imagem inválido")
+		writeError(w, http.StatusInternalServerError, "erro ao gerar preview")
 		return
 	}
 
-	photoID := uuid.New().String()
-	originalKey, previewKey := s3client.AlbumPhotoKeys(albumID, photoID, ext)
+	originalKey, previewKey := s3client.AlbumPhotoKeys(album.ID, uuid.New().String(), ext)
 	ctx := r.Context()
+
+	// Se qualquer etapa falhar, nada fica órfão no S3.
+	salvo := false
+	defer func() {
+		if !salvo {
+			apagarObjetos(ctx, originalKey, previewKey)
+		}
+	}()
 
 	if err := s3client.UploadPrivate(ctx, originalKey, data, contentType); err != nil {
 		writeError(w, http.StatusInternalServerError, "erro ao enviar imagem para o S3")
-		return
-	}
-
-	preview, err := imgproc.GeneratePreview(img)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "erro ao gerar preview")
 		return
 	}
 	if err := s3client.UploadPublic(ctx, previewKey, preview, "image/jpeg"); err != nil {
@@ -534,31 +804,33 @@ func UploadPhoto(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	valorUnitario := album.ValorUnitarioFotografia
-	if valorUnitario == "" {
-		valorUnitario = "0.00"
-	}
-
-	foto, err := queries.CriarFotografia(ctx, db.CriarFotografiaParams{
+	foto, err := plataforma.SalvarFoto(ctx, album.IDFotografo, db.CriarFotografiaParams{
 		UrlAlta:       originalKey,
 		UrlBaixa:      previewKey,
 		IDFotografo:   userID,
-		IDAlbum:       albumID,
-		ValorUnitario: valorUnitario,
+		IDAlbum:       album.ID,
+		ValorUnitario: album.ValorUnitarioFotografia,
+		Tamanho:       int64(len(data) + len(preview)),
 	})
+	if respondeuLimite(w, err) {
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "erro ao salvar foto no banco")
 		return
 	}
+	salvo = true
+	facial.Avisar()
 
+	// A sala inclui clientes: o evento leva só o preview, nunca o original.
+	ws.GetHub().Broadcast(album.ID, ws.Event{Type: "new_photo", Data: fotoParaPublico(foto)})
 	writeJSON(w, http.StatusCreated, comURLFoto(foto))
 }
 
 // DELETE /api/albums/{id}/photos/{photoId}  — dono OU colaborador
 func DeletePhoto(w http.ResponseWriter, r *http.Request) {
-	albumID, err := parseAlbumID(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "id de álbum inválido")
+	album, papel, ok := albumParaEditarFotos(w, r)
+	if !ok {
 		return
 	}
 	photoID, err := strconv.ParseInt(r.PathValue("photoId"), 10, 64)
@@ -568,37 +840,22 @@ func DeletePhoto(w http.ResponseWriter, r *http.Request) {
 	}
 	userID := r.Context().Value(middleware.UserIDKey).(int64)
 
+	ctx := r.Context()
 	queries := db.GetQueries()
-	album, err := queries.ObterAlbumPorID(r.Context(), albumID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "álbum não encontrado")
+	foto, err := queries.ObterFotografiaPorID(ctx, photoID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusInternalServerError, "erro ao buscar foto")
 		return
 	}
-	isOwner := album.IDFotografo == userID
-	if !isOwner {
-		isCollab, _ := queries.VerificarFotografoAlbum(r.Context(), userID, albumID)
-		if !isCollab {
-			writeError(w, http.StatusForbidden, "acesso negado")
-			return
-		}
-	}
-
-	foto, err := queries.ObterFotografiaPorID(r.Context(), photoID)
-	if err != nil {
+	if err != nil || foto.IDAlbum != album.ID || !foto.Ativo {
 		writeError(w, http.StatusNotFound, "foto não encontrada")
 		return
 	}
-	if foto.IDAlbum != albumID {
-		writeError(w, http.StatusForbidden, "esta foto não pertence ao álbum informado")
-		return
-	}
 	// Dono do álbum pode remover qualquer foto; colaborador só as que ele enviou.
-	if !isOwner && foto.IDFotografo != userID {
+	if papel != papelDono && foto.IDFotografo != userID {
 		writeError(w, http.StatusForbidden, "acesso negado: esta foto pertence a outro fotógrafo")
 		return
 	}
-
-	ctx := r.Context()
 
 	// Se a foto já faz parte de algum pedido, não pode ser apagada de vez
 	// (quebraria o histórico do pedido e os downloads de quem comprou).
@@ -608,24 +865,25 @@ func DeletePhoto(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "erro ao verificar pedidos da foto")
 		return
 	}
-
-	if emPedido > 0 {
-		if err := queries.DesativarFotografia(ctx, photoID); err != nil {
+	apagada := false
+	if emPedido == 0 {
+		err = queries.DeletarFotografia(ctx, photoID)
+		// Um pedido pode ter sido criado depois da contagem: a chave estrangeira
+		// barra a exclusão e a foto cai no soft delete.
+		if err != nil && !db.ViolouReferencia(err) {
 			writeError(w, http.StatusInternalServerError, "erro ao remover foto do banco")
 			return
 		}
-		w.WriteHeader(http.StatusNoContent)
-		return
+		apagada = err == nil
 	}
-
-	// Sem pedidos: remove definitivamente do banco e os objetos do S3.
-	if err := queries.DeletarFotografia(ctx, photoID); err != nil {
+	if apagada {
+		apagarObjetos(ctx, s3client.KeyFromURL(foto.UrlAlta), s3client.KeyFromURL(foto.UrlBaixa))
+	} else if err := queries.DesativarFotografia(ctx, photoID); err != nil {
 		writeError(w, http.StatusInternalServerError, "erro ao remover foto do banco")
 		return
 	}
-	_ = s3client.DeleteObject(ctx, s3client.KeyFromURL(foto.UrlAlta))
-	_ = s3client.DeleteObject(ctx, s3client.KeyFromURL(foto.UrlBaixa))
 
+	ws.GetHub().Broadcast(album.ID, ws.Event{Type: "photo_removed", Data: map[string]int64{"id": photoID}})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -638,7 +896,8 @@ func UploadCover(w http.ResponseWriter, r *http.Request) {
 	}
 	userID := r.Context().Value(middleware.UserIDKey).(int64)
 
-	if _, err := albumDoFotografo(r, albumID, userID); err != nil {
+	anterior, err := albumDoFotografo(r, albumID, userID)
+	if err != nil {
 		respondAlbumErr(w, err)
 		return
 	}
@@ -648,9 +907,8 @@ func UploadCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	img, _, err := imgproc.Decode(data)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "arquivo de imagem inválido")
+	img, ok := decodificarImagem(w, data)
+	if !ok {
 		return
 	}
 
@@ -661,7 +919,7 @@ func UploadCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	coverKey := s3client.AlbumCoverKey(albumID)
+	coverKey := s3client.NovaCapaKey(albumID)
 	if err := s3client.UploadPublic(r.Context(), coverKey, buf.Bytes(), "image/jpeg"); err != nil {
 		writeError(w, http.StatusInternalServerError, "erro ao enviar capa para o S3")
 		return
@@ -670,13 +928,18 @@ func UploadCover(w http.ResponseWriter, r *http.Request) {
 	// Grava apenas a key; a URL é montada na leitura.
 	album, err := db.GetQueries().AtualizarCapaAlbum(r.Context(), albumID, coverKey)
 	if err != nil {
+		_ = s3client.DeleteObject(context.WithoutCancel(r.Context()), coverKey)
 		writeError(w, http.StatusInternalServerError, "erro ao atualizar capa no banco")
 		return
+	}
+	if antiga := s3client.KeyFromURL(anterior.CapaUrl.String); anterior.CapaUrl.Valid && antiga != "" {
+		_ = s3client.DeleteObject(context.WithoutCancel(r.Context()), antiga)
 	}
 	writeJSON(w, http.StatusOK, comURLAlbum(album))
 }
 
-// POST /api/albums/{id}/invites/{inviteId}/resend — somente dono
+// POST /api/albums/{id}/invites/{inviteId}/resend — somente dono. Reenvia o
+// e-mail e renova a validade do convite.
 func ResendInvite(w http.ResponseWriter, r *http.Request) {
 	albumID, err := parseAlbumID(r)
 	if err != nil {
@@ -690,132 +953,115 @@ func ResendInvite(w http.ResponseWriter, r *http.Request) {
 	}
 	userID := r.Context().Value(middleware.UserIDKey).(int64)
 
-	queries := db.GetQueries()
 	album, err := albumDoFotografo(r, albumID, userID)
 	if err != nil {
 		respondAlbumErr(w, err)
 		return
 	}
-
-	convites, err := queries.ListarConvitesPorAlbum(r.Context(), albumID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "erro ao buscar convites")
+	if !email.Configurado() {
+		writeError(w, http.StatusServiceUnavailable, "o envio de e-mails não está configurado — revogue este convite e crie outro para copiar o link")
+		return
+	}
+	if !limiteConvites.permitir(strconv.FormatInt(userID, 10)) {
+		writeError(w, http.StatusTooManyRequests, msgMuitasTentativas)
 		return
 	}
 
-	var convite *db.Convite
-	for i, c := range convites {
-		if c.ID == inviteID {
-			convite = &convites[i]
-			break
-		}
-	}
-	if convite == nil || convite.UsedAt.Valid {
+	convite, err := db.GetQueries().RenovarConvite(r.Context(), inviteID, albumID, time.Now().Add(validadeConvite))
+	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "convite não encontrado ou já utilizado")
 		return
 	}
-
-	capaURL := ""
-	if album.CapaUrl.Valid {
-		capaURL = s3client.PublicURL(album.CapaUrl.String)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao buscar convite")
+		return
 	}
-	go func() {
-		if err := email.EnviarConviteAlbum(convite.Email, album.Titulo, convite.Token, capaURL); err != nil {
-			fmt.Printf("[WARN] falha ao reenviar email para %s: %v\n", convite.Email, err)
-		}
-	}()
 
-	writeJSON(w, http.StatusOK, map[string]any{"status": "enviado"})
+	enviarConvite(convite, album)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "enviado", "expires_at": convite.ExpiresAt})
 }
 
 // PUT /api/albums/{id}/photos/reorder — dono OU colaborador fotógrafo
 func ReorderPhotos(w http.ResponseWriter, r *http.Request) {
-	albumID, err := parseAlbumID(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "id inválido")
+	album, _, ok := albumParaEditarFotos(w, r)
+	if !ok {
 		return
-	}
-	userID := r.Context().Value(middleware.UserIDKey).(int64)
-
-	queries := db.GetQueries()
-	album, err := queries.ObterAlbumPorID(r.Context(), albumID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "álbum não encontrado")
-		return
-	}
-	if album.IDFotografo != userID {
-		isCollab, _ := queries.VerificarFotografoAlbum(r.Context(), userID, albumID)
-		if !isCollab {
-			writeError(w, http.StatusForbidden, "acesso negado")
-			return
-		}
 	}
 
 	var req struct {
 		FotoIDs []int64 `json:"foto_ids"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "corpo inválido")
+	if !lerJSON(w, r, &req) {
+		return
+	}
+	vistos := make(map[int64]bool, len(req.FotoIDs))
+	for _, id := range req.FotoIDs {
+		if vistos[id] {
+			writeError(w, http.StatusBadRequest, "a lista tem fotos repetidas")
+			return
+		}
+		vistos[id] = true
+	}
+	if len(req.FotoIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "foto_ids é obrigatório")
 		return
 	}
 
-	for i, id := range req.FotoIDs {
-		_ = queries.AtualizarOrdemFotografia(r.Context(), id, albumID, int64(i+1))
+	err := db.GetQueries().ReordenarFotografias(r.Context(), album.ID, req.FotoIDs)
+	if errors.Is(err, db.ErrFotosDivergentes) {
+		writeError(w, http.StatusConflict, "as fotos do álbum mudaram — recarregue a página e tente de novo")
+		return
 	}
-
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao salvar a ordem das fotos")
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// GET /api/albums/{id}/photos — paginado
+// GET /api/albums/{id}/photos — paginado, com o mesmo critério de acesso do GetAlbum
 func ListPhotos(w http.ResponseWriter, r *http.Request) {
-	albumID, err := parseAlbumID(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "id inválido")
+	album, papel, ok := albumEPapel(w, r)
+	if !ok {
 		return
 	}
-	userID := r.Context().Value(middleware.UserIDKey).(int64)
-	tipo, _ := r.Context().Value(middleware.UserTipoKey).(string)
-
-	queries := db.GetQueries()
-	album, err := queries.ObterAlbumPorID(r.Context(), albumID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "álbum não encontrado")
+	// Álbum liberado por rosto não entrega fotos por esta rota (só pelo unlock).
+	if bloqueadoPorRosto(album, papel) {
+		writeJSON(w, http.StatusOK, map[string]any{"fotos": []fotoPublicaDTO{}, "total": 0, "offset": 0, "bloqueado_rosto": true})
 		return
 	}
 
-	if tipo == "cliente" {
-		hasAccess, _ := queries.VerificarAcessoClienteAlbum(r.Context(), userID, albumID)
-		if !hasAccess {
-			writeError(w, http.StatusForbidden, "acesso negado")
-			return
-		}
-	} else if album.IDFotografo != userID {
-		isCollab, _ := queries.VerificarFotografoAlbum(r.Context(), userID, albumID)
-		if !isCollab {
-			writeError(w, http.StatusForbidden, "acesso negado")
-			return
-		}
-	}
-
-	offset, _ := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
+	offset, _ := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 32)
+	offset = max(offset, 0)
 	const pageSize = 50
 
-	fotos, err := queries.ListarFotografiasPorAlbumPaginado(r.Context(), albumID, pageSize, offset)
-	if err != nil || fotos == nil {
-		fotos = []db.Fotografia{}
+	queries := db.GetQueries()
+	fotos, err := queries.ListarFotografiasPorAlbumPaginado(r.Context(), album.ID, pageSize, offset)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao listar fotos")
+		return
 	}
-	total, _ := queries.ContarFotografiasPorAlbum(r.Context(), albumID)
-
-	if tipo == "cliente" {
-		fotosCliente := make([]fotoPublicaDTO, len(fotos))
-		for i, f := range fotos {
-			fotosCliente[i] = fotoPublicaDTO{ID: f.ID, UrlBaixa: s3client.PublicURL(f.UrlBaixa), CriadoEm: f.CriadoEm}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"fotos": fotosCliente, "total": total, "offset": offset})
+	total, err := queries.ContarFotografiasPorAlbum(r.Context(), album.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao listar fotos")
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{"fotos": comURLFotos(fotos), "total": total, "offset": offset})
+	var lista any = fotosParaPublico(fotos)
+	if podeEditarFotos(papel) {
+		lista = comURLFotos(fotos)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"fotos": lista, "total": total, "offset": offset})
+}
+
+// respondeuLimite responde quando o plano não permite a ação.
+func respondeuLimite(w http.ResponseWriter, err error) bool {
+	var limite *plataforma.ErrLimite
+	if !errors.As(err, &limite) {
+		return false
+	}
+	writeJSON(w, http.StatusPaymentRequired, map[string]any{"error": limite.Msg, "limite_do_plano": true})
+	return true
 }
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
@@ -856,8 +1102,11 @@ var errForbidden = errors.New("forbidden")
 
 func albumDoFotografo(r *http.Request, albumID, userID int64) (db.Albun, error) {
 	album, err := db.GetQueries().ObterAlbumPorID(r.Context(), albumID)
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		return db.Albun{}, errAlbumNotFound
+	}
+	if err != nil {
+		return db.Albun{}, err
 	}
 	if album.IDFotografo != userID {
 		return db.Albun{}, errForbidden

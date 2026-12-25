@@ -4,8 +4,19 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
+)
+
+// Limites do pool. O padrão do database/sql (conexões ilimitadas, só 2 ociosas)
+// abre e fecha conexões a cada pico e pode esgotar o max_connections do Postgres
+// (100 por padrão).
+const (
+	maxConexoes      = 25
+	maxOciosas       = 10
+	conexaoVidaMax   = 30 * time.Minute
+	conexaoOciosaMax = 5 * time.Minute
 )
 
 var (
@@ -14,19 +25,11 @@ var (
 )
 
 func Init() error {
-	dbURL := os.Getenv("DB_URL")
-	if dbURL == "" {
-		dbURL = "postgres://postgres:go-gallery@localhost:5432/gallery?sslmode=disable"
-	}
-	var err error
-	globalDB, err = sql.Open("pgx", dbURL)
+	queries, conn, err := NewConn()
 	if err != nil {
-		return fmt.Errorf("erro ao conectar ao banco: %w", err)
+		return err
 	}
-	if err = globalDB.Ping(); err != nil {
-		return fmt.Errorf("erro ao pingar o banco: %w", err)
-	}
-	globalQueries = New(globalDB)
+	globalQueries, globalDB = queries, conn
 	return nil
 }
 
@@ -38,7 +41,7 @@ func GetDB() *sql.DB {
 	return globalDB
 }
 
-// NewConn is kept for the migration runner.
+// NewConn abre um pool próprio; usado pelo Init e pelo runner de migrations.
 func NewConn() (*Queries, *sql.DB, error) {
 	dbURL := os.Getenv("DB_URL")
 	if dbURL == "" {
@@ -48,7 +51,12 @@ func NewConn() (*Queries, *sql.DB, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("erro ao conectar ao banco de dados: %w", err)
 	}
+	conn.SetMaxOpenConns(maxConexoes)
+	conn.SetMaxIdleConns(maxOciosas)
+	conn.SetConnMaxLifetime(conexaoVidaMax)
+	conn.SetConnMaxIdleTime(conexaoOciosaMax)
 	if err = conn.Ping(); err != nil {
+		conn.Close()
 		return nil, nil, fmt.Errorf("erro ao pingar o banco de dados: %w", err)
 	}
 	return New(conn), conn, nil

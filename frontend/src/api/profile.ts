@@ -14,3 +14,6 @@ export const uploadProfilePhoto = (file: File) => {
     headers: { 'Content-Type': 'multipart/form-data' },
   }).then((r) => r.data)
 }
+
+export const changePassword = (senhaAtual: string, novaSenha: string) =>
+  api.post('/profile/password', { senha_atual: senhaAtual, nova_senha: novaSenha })

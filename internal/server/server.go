@@ -2,27 +2,11 @@ package server
 
 import (
 	"net/http"
-	"os"
-	"path"
-	"path/filepath"
 
 	"github.com/FelippeRibeiro/go-gallery/internal/handler"
 	"github.com/FelippeRibeiro/go-gallery/internal/middleware"
+	s3client "github.com/FelippeRibeiro/go-gallery/internal/s3"
 )
-
-// spaHandler serves static files from root. Unknown paths fall back to index.html
-// so React Router can handle client-side navigation.
-type spaHandler struct{ root string }
-
-func (h spaHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	upath := path.Clean("/" + r.URL.Path)
-	full := filepath.Join(h.root, filepath.FromSlash(upath))
-	if _, err := os.Stat(full); os.IsNotExist(err) {
-		http.ServeFile(w, r, filepath.Join(h.root, "index.html"))
-		return
-	}
-	http.FileServer(http.Dir(h.root)).ServeHTTP(w, r)
-}
 
 func New() http.Handler {
 	mux := http.NewServeMux()
@@ -35,7 +19,10 @@ func New() http.Handler {
 	// Auth — público
 	mux.HandleFunc("POST /api/auth/register", handler.Register)
 	mux.HandleFunc("POST /api/auth/login", handler.Login)
+	mux.HandleFunc("POST /api/auth/invite", handler.GetInvite)
 	mux.HandleFunc("POST /api/auth/accept-invite", handler.AcceptInvite)
+	mux.HandleFunc("POST /api/auth/forgot-password", handler.ForgotPassword)
+	mux.HandleFunc("POST /api/auth/reset-password", handler.ResetPassword)
 	mux.HandleFunc("POST /api/auth/logout", handler.Logout)
 
 	// Usuário autenticado (decodificado do cookie JWT)
@@ -53,14 +40,14 @@ func New() http.Handler {
 	mux.HandleFunc("GET /api/profile", middleware.RequireAuth(handler.GetProfile))
 	mux.HandleFunc("PATCH /api/profile", middleware.RequireAuth(handler.UpdateProfile))
 	mux.HandleFunc("POST /api/profile/photo", middleware.RequireAuth(handler.UploadProfilePhoto))
-
-	// Upload legado — protegido
-	mux.HandleFunc("POST /api/upload", middleware.RequireAuth(handler.Upload))
+	mux.HandleFunc("POST /api/profile/password", middleware.RequireAuth(handler.ChangePassword))
 
 	// Álbuns — protegidos
 	mux.HandleFunc("GET /api/albums", middleware.RequireAuth(handler.ListAlbums))
 	mux.HandleFunc("POST /api/albums", middleware.RequireAuth(handler.CreateAlbum))
 	mux.HandleFunc("GET /api/albums/{id}", middleware.RequireAuth(handler.GetAlbum))
+	mux.HandleFunc("PATCH /api/albums/{id}", middleware.RequireAuth(handler.UpdateAlbum))
+	mux.HandleFunc("DELETE /api/albums/{id}", middleware.RequireAuth(handler.DeleteAlbum))
 	mux.HandleFunc("PATCH /api/albums/{id}/visibility", middleware.RequireAuth(handler.UpdateVisibility))
 	mux.HandleFunc("POST /api/albums/{id}/cover", middleware.RequireAuth(handler.UploadCover))
 
@@ -95,16 +82,51 @@ func New() http.Handler {
 
 	// Vendas — visão do fotógrafo sobre os pedidos dos seus álbuns
 	mux.HandleFunc("GET /api/sales", middleware.RequireAuth(handler.ListSales))
+	mux.HandleFunc("GET /api/sales/export", middleware.RequireAuth(handler.ExportSales))
 	mux.HandleFunc("GET /api/sales/{id}", middleware.RequireAuth(handler.GetSale))
+
+	// Configuração pública da plataforma
+	mux.HandleFunc("GET /api/config", handler.GetConfig)
+	mux.HandleFunc("GET /api/config/legal", handler.GetLegal)
+
+	// Plano do fotógrafo e conta que recebe as vendas
+	mux.HandleFunc("GET /api/plan", middleware.RequireAuth(handler.GetPlan))
+	mux.HandleFunc("POST /api/plan/subscribe", middleware.RequireAuth(handler.Subscribe))
+	mux.HandleFunc("POST /api/plan/cancel", middleware.RequireAuth(handler.CancelSubscription))
+	mux.HandleFunc("POST /api/mp/connect", middleware.RequireAuth(handler.ConnectMP))
+	mux.HandleFunc("DELETE /api/mp/connect", middleware.RequireAuth(handler.DisconnectMP))
+	mux.HandleFunc("GET /api/mp/callback", handler.CallbackMP)
+
+	// Painel do administrador
+	mux.HandleFunc("GET /api/admin/summary", handler.SomenteAdmin(handler.AdminSummary))
+	mux.HandleFunc("GET /api/admin/config", handler.SomenteAdmin(handler.AdminGetConfig))
+	mux.HandleFunc("PATCH /api/admin/config", handler.SomenteAdmin(handler.AdminUpdateConfig))
+	mux.HandleFunc("POST /api/admin/logo", handler.SomenteAdmin(handler.AdminUploadLogo))
+	mux.HandleFunc("DELETE /api/admin/logo", handler.SomenteAdmin(handler.AdminDeleteLogo))
+	mux.HandleFunc("GET /api/admin/users", handler.SomenteAdmin(handler.AdminListUsers))
+	mux.HandleFunc("PATCH /api/admin/users/{id}", handler.SomenteAdmin(handler.AdminUpdateUser))
+	mux.HandleFunc("GET /api/admin/orders", handler.SomenteAdmin(handler.AdminListOrders))
+	mux.HandleFunc("GET /api/admin/audit", handler.SomenteAdmin(handler.AdminAudit))
 
 	// Webhook do Mercado Pago — público (sem autenticação)
 	mux.HandleFunc("POST /api/webhooks/mercadopago", handler.MercadoPagoWebhook)
 
+	// Busca por rosto
+	mux.HandleFunc("POST /api/faces/search", middleware.OptionalAuth(handler.SearchFaces))
+	mux.HandleFunc("POST /api/albums/{id}/faces/unlock", middleware.OptionalAuth(handler.UnlockAlbumFaces))
+
 	// WebSocket
 	mux.HandleFunc("GET /ws/albums/{id}", handler.ServeAlbumWS)
+
+	// Rotas de API desconhecidas: 404 em vez do HTML da SPA
+	mux.HandleFunc("/api/", rotaInexistente)
+	mux.HandleFunc("/ws/", rotaInexistente)
 
 	// Frontend SPA — serve arquivos buildados; fallback para index.html
 	mux.Handle("/", spaHandler{root: "public"})
 
-	return middleware.CORS(mux)
+	// O log fica por fora para ver o status final; o gzip, por dentro, junto às rotas.
+	return middleware.LogERecuperacao(
+		middleware.Cabecalhos(s3client.PublicEndpoint(),
+			middleware.CORS(middleware.MesmaOrigem(middleware.Gzip(mux)))))
 }

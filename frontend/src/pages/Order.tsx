@@ -1,241 +1,442 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { useParams, Link } from 'react-router-dom'
-import { ArrowLeft, Download, Package, Loader2, QrCode, CreditCard, Copy, Check } from 'lucide-react'
-import { getOrder, createCheckout, createPix } from '@/api/orders'
-import type { Pedido, PedidoFotoInfo } from '@/types'
-import type { Album } from '@/types'
+import { useParams, useSearchParams, Link } from 'react-router-dom'
+import { ArrowLeft, Check, Copy, CreditCard, Download, Loader2, PackageX, QrCode, RefreshCw } from 'lucide-react'
+import { getOrder, createCheckout, createPix, verificarDownload } from '@/api/orders'
+import type { PedidoDetalhe, Pix } from '@/types'
 import Layout from '@/components/Layout'
 import SkeletonImage from '@/components/SkeletonImage'
+import StateMessage from '@/components/StateMessage'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
+import { apiError, formatBRL } from '@/lib/format'
+import { STATUS_PEDIDO, plural } from '@/lib/pedidos'
 import { toast } from 'sonner'
 
-type PixData = { qr_code: string; qr_code_base64: string; ticket_url: string }
+const INTERVALO_MS = 4000
+// Sem um PIX na tela (cartão em análise, volta do checkout), para de consultar
+// depois disso e deixa o botão "Verificar agora".
+const LIMITE_MS = 5 * 60 * 1000
+
+const relogio = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+
+/** Copia o texto; o fallback cobre http sem TLS, onde a API não existe. */
+async function copiar(texto: string, campo: HTMLInputElement | null): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(texto)
+    return true
+  } catch {
+    campo?.focus()
+    campo?.select()
+    try {
+      return document.execCommand('copy')
+    } catch {
+      return false
+    }
+  }
+}
+
+const pedidoEmAberto = (e: unknown) =>
+  (e as { response?: { data?: { pedido_em_aberto?: number } } })?.response?.data?.pedido_em_aberto ?? null
 
 export default function Order() {
   const { id } = useParams<{ id: string }>()
   const orderId = Number(id)
+  const [searchParams, setSearchParams] = useSearchParams()
 
-  const [pedido, setPedido] = useState<Pedido | null>(null)
-  const [album, setAlbum] = useState<Album | null>(null)
-  const [fotos, setFotos] = useState<PedidoFotoInfo[]>([])
-  const [loading, setLoading] = useState(true)
-
-  // Pagamento
+  const [dados, setDados] = useState<PedidoDetalhe | null>(null)
+  const [erro, setErro] = useState('')
   const [payLoading, setPayLoading] = useState<'pix' | 'card' | null>(null)
-  const [pix, setPix] = useState<PixData | null>(null)
-  const [copied, setCopied] = useState(false)
+  const [payErro, setPayErro] = useState('')
+  // Outro pedido com as mesmas fotos e um pagamento em aberto.
+  const [outroPedido, setOutroPedido] = useState<number | null>(null)
+  const [baixando, setBaixando] = useState(false)
+  const [downloadErro, setDownloadErro] = useState('')
+  const [verificando, setVerificando] = useState(false)
+  // fim: instante local calculado com os segundos do servidor, para não depender
+  // do relógio do aparelho.
+  const [pix, setPix] = useState<(Pix & { fim: number }) | null>(null)
+  const [restante, setRestante] = useState(0)
+  const [copiado, setCopiado] = useState(false)
+  // O Checkout Pro volta com payment_id/status na URL. Servem só para saber que
+  // o cliente voltou: o status vem sempre do servidor.
+  const [voltou, setVoltou] = useState(() => searchParams.has('payment_id') || searchParams.has('collection_id'))
+  const [esgotado, setEsgotado] = useState(false)
+  const codigoRef = useRef<HTMLInputElement>(null)
+  const statusAnterior = useRef<string>()
 
-  const refreshOrder = useCallback(async () => {
+  const atualizar = useCallback(async () => {
     const res = await getOrder(orderId)
-    setPedido(res.pedido)
-    setAlbum(res.album)
-    setFotos(res.fotos)
-    return res.pedido
+    const antes = statusAnterior.current
+    statusAnterior.current = res.pedido.Status
+    setDados(res)
+    if (antes && antes !== 'pago' && res.pedido.Status === 'pago') {
+      toast.success('Pagamento confirmado!')
+    }
+    if (res.pedido.Status !== 'pendente') {
+      setPix(null)
+      setVoltou(false)
+    }
+    return res
   }, [orderId])
 
-  useEffect(() => {
-    refreshOrder()
-      .catch(() => toast.error('Pedido não encontrado'))
-      .finally(() => setLoading(false))
-  }, [refreshOrder])
+  const carregar = useCallback(() => {
+    setErro('')
+    atualizar().catch((e) => setErro(apiError(e, 'Não foi possível carregar o pedido.')))
+  }, [atualizar])
 
-  // Polling: enquanto o PIX está exibido e o pedido pendente, consulta o status.
-  const pago = pedido?.Status === 'pago'
-  const pollingRef = useRef<number | null>(null)
   useEffect(() => {
-    if (!pix || pago) {
-      if (pollingRef.current) window.clearInterval(pollingRef.current)
-      return
+    statusAnterior.current = undefined
+    setPayErro('')
+    setOutroPedido(null)
+    setDownloadErro('')
+    setDados(null)
+    setPix(null)
+    carregar()
+  }, [carregar])
+
+  // Tira os dados do Mercado Pago da barra de endereço.
+  useEffect(() => {
+    if (searchParams.size > 0) setSearchParams({}, { replace: true })
+  }, [searchParams, setSearchParams])
+
+  // O botão "voltar" do navegador pode restaurar a página com o checkout ainda
+  // marcado como "abrindo".
+  useEffect(() => {
+    const aoRestaurar = (e: PageTransitionEvent) => {
+      if (!e.persisted) return
+      setPayLoading(null)
+      setVoltou(true)
+      carregar()
     }
-    pollingRef.current = window.setInterval(async () => {
+    window.addEventListener('pageshow', aoRestaurar)
+    return () => window.removeEventListener('pageshow', aoRestaurar)
+  }, [carregar])
+
+  const status = dados?.pedido.Status
+  const pixAtivo = !!pix && restante > 0
+  const emAberto = dados?.pagamento.em_aberto ?? null
+  const aguardando = status === 'pendente' && (pixAtivo || voltou || !!emAberto)
+
+  // Consulta o status enquanto há um pagamento em andamento. Para no estado
+  // final e enquanto a aba está escondida.
+  useEffect(() => {
+    if (!aguardando) return
+    setEsgotado(false)
+    const inicio = Date.now()
+    let timer: number | undefined
+    let ativo = true
+    const agendar = () => {
+      window.clearTimeout(timer)
+      if (ativo && !document.hidden) timer = window.setTimeout(consultar, INTERVALO_MS)
+    }
+    const consultar = async () => {
+      if (!pixAtivo && Date.now() - inicio > LIMITE_MS) {
+        setEsgotado(true)
+        return
+      }
       try {
-        const p = await refreshOrder()
-        if (p.Status === 'pago') {
-          toast.success('Pagamento confirmado!')
-          setPix(null)
-        }
-      } catch { /* ignora erros transitórios de polling */ }
-    }, 4000)
-    return () => {
-      if (pollingRef.current) window.clearInterval(pollingRef.current)
+        await atualizar()
+      } catch { /* erro passageiro: tenta na próxima */ }
+      agendar()
     }
-  }, [pix, pago, refreshOrder])
+    const aoMudarVisibilidade = () => {
+      window.clearTimeout(timer)
+      if (!document.hidden) consultar()
+    }
+    agendar()
+    document.addEventListener('visibilitychange', aoMudarVisibilidade)
+    return () => {
+      ativo = false
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', aoMudarVisibilidade)
+    }
+  }, [aguardando, pixAtivo, atualizar])
 
-  const handlePix = async () => {
+  // Contagem regressiva do PIX.
+  useEffect(() => {
+    if (!pix) return
+    const contar = () => setRestante(Math.max(0, Math.ceil((pix.fim - Date.now()) / 1000)))
+    contar()
+    const t = window.setInterval(contar, 1000)
+    return () => window.clearInterval(t)
+  }, [pix])
+
+  const gerarPix = async () => {
     setPayLoading('pix')
+    setPayErro('')
+    setOutroPedido(null)
     try {
-      const data = await createPix(orderId)
-      setPix({ qr_code: data.qr_code, qr_code_base64: data.qr_code_base64, ticket_url: data.ticket_url })
-    } catch (e: unknown) {
-      const msg = (e as { response?: { data?: { error?: string } } })?.response?.data?.error ?? 'Erro ao gerar PIX'
-      toast.error(msg)
+      const novo = await createPix(orderId)
+      setRestante(novo.segundos_restantes)
+      setPix({ ...novo, fim: Date.now() + novo.segundos_restantes * 1000 })
+      setCopiado(false)
+      await atualizar().catch(() => undefined)
+    } catch (e) {
+      setPayErro(apiError(e, 'Não foi possível gerar o PIX. Tente de novo.'))
+      setOutroPedido(pedidoEmAberto(e))
+      // O pedido pode ter sido pago em outra aba.
+      atualizar().catch(() => undefined)
     } finally {
       setPayLoading(null)
     }
   }
 
-  const handleCard = async () => {
+  const abrirCheckout = async () => {
     setPayLoading('card')
+    setPayErro('')
+    setOutroPedido(null)
     try {
       const { init_point } = await createCheckout(orderId)
       window.location.href = init_point
-    } catch (e: unknown) {
-      const msg = (e as { response?: { data?: { error?: string } } })?.response?.data?.error ?? 'Erro ao iniciar checkout'
-      toast.error(msg)
+    } catch (e) {
+      setPayErro(apiError(e, 'Não foi possível abrir o checkout. Tente de novo.'))
+      setOutroPedido(pedidoEmAberto(e))
       setPayLoading(null)
+      atualizar().catch(() => undefined)
     }
   }
 
-  const copyPix = async () => {
+  // Confere antes: num link de download, o erro apareceria como uma página em branco.
+  const baixarTudo = async () => {
+    setBaixando(true)
+    setDownloadErro('')
+    try {
+      await verificarDownload(orderId)
+      window.location.href = `/api/orders/${orderId}/download`
+    } catch (e) {
+      setDownloadErro(apiError(e, 'Não foi possível baixar as fotos. Tente de novo.'))
+    } finally {
+      setBaixando(false)
+    }
+  }
+
+  const verificar = async () => {
+    setVerificando(true)
+    try {
+      const { pedido } = await atualizar()
+      if (pedido.Status === 'pendente') toast.info('O pagamento ainda não foi confirmado.')
+    } catch (e) {
+      toast.error(apiError(e, 'Não foi possível verificar o pagamento.'))
+    } finally {
+      setVerificando(false)
+    }
+  }
+
+  const copiarPix = async () => {
     if (!pix) return
-    await navigator.clipboard.writeText(pix.qr_code)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
+    if (await copiar(pix.qr_code, codigoRef.current)) {
+      setCopiado(true)
+      window.setTimeout(() => setCopiado(false), 2500)
+    } else {
+      toast.error('Não foi possível copiar. Selecione o código e copie manualmente.')
+    }
   }
 
-  if (loading) {
+  if (!dados) {
     return (
       <Layout>
-        <div className="space-y-4 max-w-2xl mx-auto">
-          <Skeleton className="h-8 w-1/3" />
-          <Skeleton className="h-32 w-full rounded-xl" />
+        <div className="mx-auto max-w-2xl space-y-4">
+          {erro ? (
+            <StateMessage
+              icon={PackageX}
+              tone="error"
+              title="Não foi possível abrir o pedido"
+              description={erro}
+              action={
+                <>
+                  <Button onClick={carregar}>Tentar de novo</Button>
+                  <Button asChild variant="outline"><Link to="/orders">Ver meus pedidos</Link></Button>
+                </>
+              }
+            />
+          ) : (
+            <>
+              <Skeleton className="h-8 w-1/3" />
+              <Skeleton className="h-48 w-full rounded-xl" />
+            </>
+          )}
         </div>
       </Layout>
     )
   }
 
-  if (!pedido || !album) {
-    return (
-      <Layout>
-        <div className="flex flex-col items-center justify-center h-64 gap-4">
-          <p className="text-muted-foreground">Pedido não encontrado.</p>
-          <Button asChild variant="outline"><Link to="/orders">Voltar</Link></Button>
-        </div>
-      </Layout>
-    )
-  }
+  const { pedido, album, fotos, pagamento } = dados
+  const pago = pedido.Status === 'pago'
+  const pagavel = pedido.Status === 'pendente' || pedido.Status === 'falhou'
+  const rotulo = STATUS_PEDIDO[pedido.Status]
+  const titulo = {
+    pago: 'Pagamento confirmado',
+    pendente: 'Aguardando pagamento',
+    falhou: 'Pagamento não concluído',
+    estornado: 'Pagamento estornado',
+  }[pedido.Status]
 
   return (
     <Layout>
-      <div className="max-w-2xl mx-auto space-y-6">
+      <div className="mx-auto max-w-2xl space-y-6">
         <div className="flex items-center gap-3">
           <Button variant="ghost" size="icon" asChild>
-            <Link to="/orders"><ArrowLeft className="h-4 w-4" /></Link>
+            <Link to="/orders" aria-label="Voltar para pedidos e pagamentos"><ArrowLeft /></Link>
           </Button>
-          <div>
-            <h1 className="text-2xl font-bold">Pedido #{pedido.ID}</h1>
-            <p className="text-sm text-muted-foreground">{album.Titulo}</p>
+          <div className="min-w-0">
+            <h1 className="text-2xl">Pedido #{pedido.ID}</h1>
+            <p className="truncate text-sm text-muted-foreground">{album.Titulo}</p>
           </div>
         </div>
 
-        {/* Summary card */}
-        <div className="rounded-xl border border-border p-6 space-y-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-primary/10 text-primary">
-              <Package className="h-6 w-6" />
-            </div>
+        {pagamento.simulado && (
+          <p className="rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning">
+            Pagamentos em modo simulado: nenhum dinheiro é cobrado.
+          </p>
+        )}
+
+        <section className="space-y-5 rounded-xl border bg-card p-5 sm:p-6" aria-label="Pagamento">
+          <div className="flex items-start justify-between gap-3" aria-live="polite">
             <div>
-              <p className="font-semibold">
-                {pago ? 'Pagamento confirmado' : pedido.Status === 'falhou' ? 'Pagamento não concluído' : 'Aguardando pagamento'}
-              </p>
-              <p className="text-sm text-muted-foreground">{fotos.length} foto{fotos.length !== 1 ? 's' : ''}</p>
+              <p className="font-medium">{titulo}</p>
+              <p className="text-sm text-muted-foreground">{plural(fotos.length, 'foto')}</p>
             </div>
-            <Badge className="ml-auto" variant={pago ? 'default' : pedido.Status === 'falhou' ? 'destructive' : 'secondary'}>
-              {pedido.Status}
-            </Badge>
+            <Badge variant={rotulo.variant}>{rotulo.label}</Badge>
           </div>
 
-          <div className="flex items-center justify-between text-sm border-t border-border pt-4">
-            <span className="text-muted-foreground">Total</span>
-            <span className="font-semibold text-lg">R$ {pedido.ValorTotal}</span>
+          <div className="flex items-baseline justify-between border-t pt-4">
+            <span className="text-sm text-muted-foreground">Total</span>
+            <span className="text-xl font-semibold tabular-nums">{formatBRL(pedido.ValorTotal)}</span>
           </div>
 
-          {pago ? (
-            /* Download direto pelo servidor: o navegador baixa o arquivo sem
-               abrir aba e sem expor o link do bucket. */
-            <>
-              <Button className="w-full" asChild>
-                <a href={`/api/orders/${orderId}/download`}>
-                  <Download className="h-4 w-4 mr-2" />
-                  Baixar todas as fotos (.zip)
-                </a>
+          {pago && (
+            <div className="space-y-2">
+              {/* Download pelo servidor: baixa sem abrir aba nem expor o bucket. */}
+              <Button className="w-full" onClick={baixarTudo} disabled={baixando}>
+                {baixando ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Download aria-hidden="true" />}
+                Baixar todas as fotos (.zip)
               </Button>
-              <p className="text-xs text-muted-foreground text-center">
-                Ou clique em uma foto abaixo para baixá-la individualmente.
-              </p>
-            </>
-          ) : pix ? (
-            /* QR Code do PIX embutido */
-            <div className="flex flex-col items-center gap-4 border-t border-border pt-4">
-              <p className="text-sm font-medium">Escaneie o QR Code para pagar com PIX</p>
-              {pix.qr_code_base64 && (
-                <img
-                  src={`data:image/png;base64,${pix.qr_code_base64}`}
-                  alt="QR Code PIX"
-                  className="w-56 h-56 rounded-lg bg-white p-2"
-                />
-              )}
-              <div className="w-full space-y-2">
-                <p className="text-xs text-muted-foreground text-center">Ou copie o código PIX (copia e cola)</p>
-                <div className="flex gap-2">
-                  <input
-                    readOnly
-                    value={pix.qr_code}
-                    className="flex-1 min-w-0 rounded-md border border-border bg-muted px-3 py-2 text-xs text-muted-foreground"
-                  />
-                  <Button size="icon" variant="outline" onClick={copyPix} title="Copiar código">
-                    {copied ? <Check className="h-4 w-4 text-green-500" /> : <Copy className="h-4 w-4" />}
-                  </Button>
-                </div>
-              </div>
-              <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                Aguardando confirmação do pagamento...
-              </div>
-            </div>
-          ) : (
-            /* Escolha do método de pagamento */
-            <div className="space-y-3 border-t border-border pt-4">
-              {pedido.Status === 'falhou' && (
-                <p className="text-sm text-destructive text-center">
-                  O pagamento anterior não foi concluído. Tente novamente abaixo.
-                </p>
-              )}
-              <p className="text-sm font-medium text-center">Escolha como pagar</p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <Button variant="outline" className="h-auto py-4 flex-col gap-2" onClick={handlePix} disabled={payLoading !== null}>
-                  {payLoading === 'pix' ? <Loader2 className="h-5 w-5 animate-spin" /> : <QrCode className="h-5 w-5" />}
-                  <span>PIX</span>
-                </Button>
-                <Button variant="outline" className="h-auto py-4 flex-col gap-2" onClick={handleCard} disabled={payLoading !== null}>
-                  {payLoading === 'card' ? <Loader2 className="h-5 w-5 animate-spin" /> : <CreditCard className="h-5 w-5" />}
-                  <span>Cartão / outros</span>
-                </Button>
-              </div>
-              <p className="text-xs text-muted-foreground text-center">
-                PIX é exibido aqui mesmo. "Cartão / outros" abre o checkout do Mercado Pago.
+              {downloadErro && <p role="alert" className="text-sm text-destructive">{downloadErro}</p>}
+              <p className="text-center text-xs text-muted-foreground">
+                Ou toque em uma foto abaixo para baixar só ela.
               </p>
             </div>
           )}
-        </div>
 
-        {/* Grade de download foto a foto — cada clique baixa o original
-            diretamente (Content-Disposition: attachment), sem abrir aba. */}
-        {pago && fotos.length > 0 && (
-          <div className="space-y-3">
-            <h2 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
-              Fotos para download ({fotos.length})
-            </h2>
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-              {fotos.map((f) => (
-                <a
-                  key={f.IDFotografia}
-                  href={`/api/orders/${orderId}/download/${f.IDFotografia}`}
-                  download
-                  className="group relative block rounded-lg overflow-hidden border border-border"
-                >
+          {pedido.Status === 'estornado' && (
+            <div className="space-y-3 border-t pt-4 text-sm text-muted-foreground">
+              <p>O valor foi devolvido e as fotos deste pedido não estão mais disponíveis para download.</p>
+              <Button variant="outline" asChild><Link to={`/albums/${album.ID}`}>Voltar ao álbum</Link></Button>
+            </div>
+          )}
+
+          {pagavel && pagamento.bloqueio && (
+            <div className="space-y-3 border-t pt-4 text-sm text-muted-foreground">
+              <p role="status" className="first-letter:uppercase">{pagamento.bloqueio}.</p>
+              <Button variant="outline" asChild><Link to="/orders">Ver meus pedidos</Link></Button>
+            </div>
+          )}
+
+          {pagavel && !pagamento.bloqueio && !pagamento.configurado && (
+            <p className="border-t pt-4 text-sm text-muted-foreground" role="status">
+              Os pagamentos ainda não estão disponíveis neste site. Seu pedido está guardado: volte mais tarde ou
+              fale com o fotógrafo.
+            </p>
+          )}
+
+          {pagavel && !pagamento.bloqueio && pagamento.configurado && (
+            <div className="space-y-4 border-t pt-4">
+              {payErro && (
+                <p role="alert" className="text-sm text-destructive first-letter:uppercase">
+                  {payErro}
+                  {outroPedido && <>. <Link to={`/orders/${outroPedido}`} className="underline">Abrir o pedido #{outroPedido}</Link></>}
+                </p>
+              )}
+
+              {pix && pixAtivo ? (
+                <div className="flex flex-col items-center gap-4">
+                  <p className="font-medium">Pague com PIX pelo app do seu banco</p>
+                  {pix.qr_code_base64 && (
+                    <img
+                      src={`data:image/png;base64,${pix.qr_code_base64}`}
+                      alt="QR Code do PIX"
+                      className="h-60 w-60 rounded-lg bg-white p-2"
+                    />
+                  )}
+                  <p className="text-sm text-muted-foreground">
+                    Expira em <span className="font-medium tabular-nums text-foreground">{relogio(restante)}</span>
+                  </p>
+                  <div className="w-full space-y-2">
+                    <label htmlFor="codigo-pix" className="text-sm text-muted-foreground">PIX copia e cola</label>
+                    <div className="flex gap-2">
+                      <input
+                        id="codigo-pix"
+                        ref={codigoRef}
+                        readOnly
+                        value={pix.qr_code}
+                        onFocus={(e) => e.currentTarget.select()}
+                        className="min-w-0 flex-1 rounded-md border border-input bg-background px-3 text-xs text-muted-foreground"
+                      />
+                      <Button variant="outline" onClick={copiarPix}>
+                        {copiado ? <Check className="text-success" aria-hidden="true" /> : <Copy aria-hidden="true" />}
+                        <span aria-live="polite">{copiado ? 'Copiado' : 'Copiar'}</span>
+                      </Button>
+                    </div>
+                  </div>
+                  <p className="flex items-center gap-2 text-sm text-muted-foreground">
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    A confirmação aparece aqui sozinha.
+                  </p>
+                  <Button variant="link" size="sm" onClick={() => setPix(null)}>Pagar de outra forma</Button>
+                </div>
+              ) : (
+                <>
+                  {pix && (
+                    <p role="status" className="text-sm text-warning">Este PIX expirou. Gere outro para pagar.</p>
+                  )}
+                  {pedido.Status === 'falhou' && (
+                    <p className="text-sm text-destructive">
+                      {pagamento.motivo_recusa ?? 'O pagamento anterior não foi concluído. Tente de novo.'}
+                    </p>
+                  )}
+                  {!pix && aguardando && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-muted px-4 py-3 text-sm">
+                      <p role="status">
+                        {emAberto?.metodo === 'pix'
+                          ? 'Você já tem um PIX gerado para este pedido.'
+                          : esgotado
+                            ? 'Ainda sem confirmação. Pagamentos em análise podem demorar.'
+                            : 'Conferindo o pagamento com o Mercado Pago…'}
+                      </p>
+                      <Button size="sm" variant="outline" onClick={verificar} disabled={verificando}>
+                        <RefreshCw className={verificando ? 'animate-spin' : ''} aria-hidden="true" />
+                        Verificar agora
+                      </Button>
+                    </div>
+                  )}
+                  <p className="font-medium">Como você quer pagar?</p>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Button className="h-auto flex-col py-4" onClick={gerarPix} disabled={payLoading !== null}>
+                      {payLoading === 'pix' ? <Loader2 className="animate-spin" aria-hidden="true" /> : <QrCode aria-hidden="true" />}
+                      {emAberto?.metodo === 'pix' && !pix ? 'Ver QR Code do PIX' : pix ? 'Gerar novo PIX' : 'PIX'}
+                    </Button>
+                    <Button variant="outline" className="h-auto flex-col py-4" onClick={abrirCheckout} disabled={payLoading !== null}>
+                      {payLoading === 'card' ? <Loader2 className="animate-spin" aria-hidden="true" /> : <CreditCard aria-hidden="true" />}
+                      Cartão e outros meios
+                    </Button>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    O PIX aparece nesta página. Cartão e outros meios abrem o checkout do Mercado Pago
+                    {pagamento.retorno_ao_site ? '.' : '; depois de pagar, volte a esta página para ver a confirmação.'}
+                  </p>
+                </>
+              )}
+            </div>
+          )}
+        </section>
+
+        {fotos.length > 0 && pedido.Status !== 'estornado' && (
+          <section className="space-y-3">
+            <h2 className="font-display text-lg">{pago ? 'Fotos para baixar' : 'Fotos do pedido'}</h2>
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
+              {fotos.map((f) => {
+                const imagem = (
                   <SkeletonImage
                     src={f.UrlBaixa}
                     alt={`Foto ${f.IDFotografia}`}
@@ -243,16 +444,26 @@ export default function Order() {
                     className="object-cover"
                     loading="lazy"
                   />
-                  <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-                    <div className="flex flex-col items-center gap-1 text-white">
-                      <Download className="h-5 w-5" />
-                      <span className="text-xs font-medium">Baixar original</span>
-                    </div>
-                  </div>
-                </a>
-              ))}
+                )
+                return pago ? (
+                  <a
+                    key={f.IDFotografia}
+                    href={`/api/orders/${orderId}/download/${f.IDFotografia}`}
+                    download
+                    aria-label={`Baixar foto ${f.IDFotografia}`}
+                    className="group relative block overflow-hidden rounded-lg border"
+                  >
+                    {imagem}
+                    <span className="absolute bottom-2 right-2 rounded-md bg-background/80 p-1.5 transition-opacity can-hover:opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100">
+                      <Download className="h-4 w-4" aria-hidden="true" />
+                    </span>
+                  </a>
+                ) : (
+                  <div key={f.IDFotografia} className="overflow-hidden rounded-lg border">{imagem}</div>
+                )
+              })}
             </div>
-          </div>
+          </section>
         )}
       </div>
     </Layout>

@@ -9,16 +9,17 @@ services:
       - path: .env
         required: false
     environment:
-      DB_URL: postgres://postgres:go-gallery@go-gallery-db:5432/gallery?sslmode=disable
+      DB_URL: postgres://postgres:${DB_PASSWORD:-go-gallery}@go-gallery-db:5432/gallery?sslmode=disable
       S3_ENDPOINT: http://minio:9000 # SDK → MinIO via rede interna
-      # S3_PUBLIC_ENDPOINT: http://localhost:9000 # URLs montadas para o navegador
-      # APP_URL: http://localhost:8080 # em prod o Go serve a SPA
-      # API_URL: http://localhost:8080
+      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-http://localhost:9000} # URLs montadas para o navegador
+      APP_URL: ${APP_URL:-http://localhost:8080} # em prod o Go serve a SPA
+      API_URL: ${API_URL:-http://localhost:8080}
+      FACIAL_URL: http://facial:8000
     depends_on:
       go-gallery-db:
         condition: service_healthy
       minio:
-        condition: service_healthy
+        condition: service_started # o servidor aguarda o storage ao iniciar
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:${PORT:-8080}/health"]
@@ -27,14 +28,29 @@ services:
       retries: 5
     networks:
       - gallery-network
+      - facial-network
+
+  # Reconhecimento facial (busca por rosto). Roda só aqui, sem serviço externo: a
+  # rede dele não tem saída para a internet e nenhuma porta é publicada.
+  facial:
+    build: ./facial
+    restart: unless-stopped
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - facial-network
 
   go-gallery-db:
     image: postgres:15
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432" # só nesta máquina
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: go-gallery
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-go-gallery}
       POSTGRES_DB: gallery
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -46,25 +62,19 @@ services:
     networks:
       - gallery-network
   minio:
-    image: minio/minio:latest
+    # minio/minio saiu do Docker Hub; a Chainguard mantém um build do mesmo
+    # servidor. Fixado por digest para o ambiente ser reproduzível.
+    image: cgr.dev/chainguard/minio:latest@sha256:c993248207127cc1e7d551822093bfc1c23b11b23fa27dea9b97544de95571b7
+    user: "0:0" # permite gravar no volume (a imagem roda como nonroot por padrão)
     ports:
       - "9000:9000" # Porta da API do S3
-      - "9001:9001" # Porta do Console Web
+      - "127.0.0.1:9001:9001" # Console Web, só nesta máquina
     environment:
-      MINIO_ROOT_USER: admin
-      MINIO_ROOT_PASSWORD: xGGXvbprQad++HqXR3pGYhPddsF+pOr0wQep06TghnU=
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-admin}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-xGGXvbprQad++HqXR3pGYhPddsF+pOr0wQep06TghnU=}
     volumes:
       - minio_data:/data
     command: server /data --console-address ":9001"
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "mc ready local || curl -sf http://localhost:9000/minio/health/live",
-        ]
-      interval: 5s
-      timeout: 5s
-      retries: 10
     networks:
       - gallery-network
 volumes:
@@ -74,3 +84,5 @@ volumes:
 networks:
   gallery-network:
     driver: bridge
+  facial-network:
+    internal: true

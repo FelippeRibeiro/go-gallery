@@ -1,121 +1,169 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
-import { ArrowLeft, Calendar, Images, Mail, ShoppingBag, User } from 'lucide-react'
+import { ArrowLeft, PackageX } from 'lucide-react'
 import { getSale } from '@/api/sales'
-import type { VendaDetalhe } from '@/types'
+import type { PagamentoVenda, VendaDetalhe } from '@/types'
 import Layout from '@/components/Layout'
 import SkeletonImage from '@/components/SkeletonImage'
+import StateMessage from '@/components/StateMessage'
+import { Badge, type BadgeProps } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
-import { toast } from 'sonner'
+import { apiError, formatBRL } from '@/lib/format'
+import { STATUS_PEDIDO, formatData, nomeMetodo, plural } from '@/lib/pedidos'
 
-function formatDate(iso: string) {
-  const d = new Date(iso)
-  if (isNaN(d.getTime())) return ''
-  return d.toLocaleDateString('pt-BR', { day: '2-digit', month: 'long', year: 'numeric' })
+const STATUS_PAGAMENTO: Record<string, { label: string; variant: BadgeProps['variant'] }> = {
+  approved: { label: 'Aprovado', variant: 'success' },
+  pending: { label: 'Aguardando', variant: 'warning' },
+  in_process: { label: 'Em análise', variant: 'warning' },
+  authorized: { label: 'Autorizado', variant: 'warning' },
+  in_mediation: { label: 'Em disputa', variant: 'warning' },
+  rejected: { label: 'Recusado', variant: 'destructive' },
+  cancelled: { label: 'Expirado ou cancelado', variant: 'secondary' },
+  refunded: { label: 'Estornado', variant: 'secondary' },
+  charged_back: { label: 'Chargeback', variant: 'destructive' },
 }
 
-function statusVariant(status: string): 'default' | 'secondary' | 'destructive' {
-  if (status === 'pago') return 'default'
-  if (status === 'falhou') return 'destructive'
-  return 'secondary'
+function Pagamento({ p, comissao }: { p: PagamentoVenda; comissao: number }) {
+  const status = STATUS_PAGAMENTO[p.status] ?? { label: p.status, variant: 'secondary' as const }
+  const linhas: [string, string][] = [['Valor', formatBRL(p.valor_bruto)]]
+  if (p.aprovado_em) {
+    linhas.push([comissao > 0 ? 'Taxas e comissão' : 'Taxa do Mercado Pago', p.valor_taxa === null ? 'Não informada' : `− ${formatBRL(p.valor_taxa)}`])
+    if (comissao > 0) linhas.push(['Comissão da plataforma, incluída acima', formatBRL(comissao)])
+    linhas.push(['Líquido', p.valor_liquido === null ? 'Não informado' : formatBRL(p.valor_liquido)])
+  }
+  if (Number(p.valor_estornado) > 0) linhas.push(['Estornado', `− ${formatBRL(p.valor_estornado)}`])
+  return (
+    <li className="space-y-3 rounded-xl border bg-card p-4">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <p className="font-medium">{nomeMetodo(p.metodo) || 'Método não informado'}</p>
+          <p className="text-sm text-muted-foreground">{formatData(p.aprovado_em ?? p.criado_em, true)}</p>
+        </div>
+        <Badge variant={status.variant}>{status.label}</Badge>
+      </div>
+      {p.duplicado && (
+        <p className="text-sm text-warning">
+          O cliente pagou este pedido mais de uma vez. Devolva este pagamento pelo painel do Mercado Pago.
+        </p>
+      )}
+      <dl className="space-y-1 text-sm">
+        {linhas.map(([nome, valor]) => (
+          <div key={nome} className="flex justify-between gap-4">
+            <dt className="text-muted-foreground">{nome}</dt>
+            <dd className="tabular-nums">{valor}</dd>
+          </div>
+        ))}
+      </dl>
+    </li>
+  )
 }
 
 export default function Sale() {
   const { id } = useParams<{ id: string }>()
   const [venda, setVenda] = useState<VendaDetalhe | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [erro, setErro] = useState('')
 
-  useEffect(() => {
+  const carregar = useCallback(() => {
+    setErro('')
+    setVenda(null)
     getSale(Number(id))
       .then(setVenda)
-      .catch(() => toast.error('Venda não encontrada'))
-      .finally(() => setLoading(false))
+      .catch((e) => setErro(apiError(e, 'Não foi possível carregar a venda.')))
   }, [id])
-
-  if (loading) {
-    return (
-      <Layout>
-        <div className="space-y-4 max-w-2xl mx-auto">
-          <Skeleton className="h-8 w-1/3" />
-          <Skeleton className="h-40 w-full rounded-xl" />
-        </div>
-      </Layout>
-    )
-  }
+  useEffect(carregar, [carregar])
 
   if (!venda) {
     return (
       <Layout>
-        <div className="flex flex-col items-center justify-center h-64 gap-4">
-          <p className="text-muted-foreground">Venda não encontrada.</p>
-          <Button asChild variant="outline"><Link to="/sales">Voltar</Link></Button>
+        <div className="mx-auto max-w-2xl space-y-4">
+          {erro ? (
+            <StateMessage
+              icon={PackageX}
+              tone="error"
+              title="Não foi possível abrir a venda"
+              description={erro}
+              action={
+                <>
+                  <Button onClick={carregar}>Tentar de novo</Button>
+                  <Button asChild variant="outline"><Link to="/sales">Voltar ao financeiro</Link></Button>
+                </>
+              }
+            />
+          ) : (
+            <>
+              <Skeleton className="h-8 w-1/3" />
+              <Skeleton className="h-40 w-full rounded-xl" />
+            </>
+          )}
         </div>
       </Layout>
     )
   }
 
-  const { pedido, album, cliente, fotos } = venda
+  const { pedido, album, cliente, fotos, pagamentos, valor_sobreposto } = venda
+  const status = STATUS_PEDIDO[pedido.Status]
 
   return (
     <Layout>
-      <div className="max-w-2xl mx-auto space-y-6">
+      <div className="mx-auto max-w-2xl space-y-6">
         <div className="flex items-center gap-3">
           <Button variant="ghost" size="icon" asChild>
-            <Link to="/sales"><ArrowLeft className="h-4 w-4" /></Link>
+            <Link to="/sales" aria-label="Voltar ao financeiro"><ArrowLeft /></Link>
           </Button>
-          <div className="min-w-0">
-            <h1 className="text-2xl font-bold">Venda #{pedido.ID}</h1>
-            <Link to={`/albums/${album.ID}`} className="text-sm text-muted-foreground hover:text-primary hover:underline">
+          <div className="min-w-0 flex-1">
+            <h1 className="text-2xl">Venda #{pedido.ID}</h1>
+            <Link to={`/albums/${album.ID}`} className="block truncate text-sm text-muted-foreground hover:text-primary hover:underline">
               {album.Titulo}
             </Link>
           </div>
-          <Badge className="ml-auto shrink-0" variant={statusVariant(pedido.Status)}>
-            {pedido.Status}
-          </Badge>
+          <Badge className="shrink-0" variant={status.variant}>{status.label}</Badge>
         </div>
 
-        {/* Comprador + resumo */}
-        <div className="rounded-xl border border-border p-6 space-y-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-primary/10 text-primary">
-              <User className="h-6 w-6" />
-            </div>
-            <div className="min-w-0">
-              <p className="font-semibold truncate">{cliente.nome}</p>
-              <p className="text-sm text-muted-foreground flex items-center gap-1 truncate">
-                <Mail className="h-3.5 w-3.5 shrink-0" />
+        <section className="space-y-4 rounded-xl border bg-card p-5 sm:p-6">
+          <div className="min-w-0">
+            <p className="truncate font-medium">{cliente.nome}</p>
+            {cliente.email && (
+              <a href={`mailto:${cliente.email}`} className="block truncate text-sm text-muted-foreground hover:underline">
                 {cliente.email}
-              </p>
-            </div>
+              </a>
+            )}
           </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 border-t border-border pt-4 text-sm">
-            <div className="flex items-center gap-2 text-muted-foreground">
-              <Calendar className="h-4 w-4 shrink-0" />
-              {formatDate(pedido.CriadoEm)}
-            </div>
-            <div className="flex items-center gap-2 text-muted-foreground">
-              <Images className="h-4 w-4 shrink-0" />
-              {fotos.length} foto{fotos.length !== 1 ? 's' : ''}
-            </div>
-            <div className="flex items-center gap-2 sm:justify-end">
-              <ShoppingBag className="h-4 w-4 shrink-0 text-muted-foreground" />
-              <span className="font-semibold text-lg">R$ {pedido.ValorTotal}</span>
-            </div>
+          <div className="flex items-baseline justify-between gap-4 border-t pt-4">
+            <p className="text-sm text-muted-foreground">
+              {plural(fotos.length, 'foto')} · pedido em {formatData(pedido.CriadoEm, true)}
+            </p>
+            <p className="text-xl font-semibold tabular-nums">{formatBRL(pedido.ValorTotal)}</p>
           </div>
-        </div>
+        </section>
 
-        {/* Fotos vendidas */}
+        <section className="space-y-3">
+          <h2 className="font-display text-lg">Pagamentos</h2>
+          {Number(valor_sobreposto) > 0 && (
+            <p className="rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning">
+              O cliente já tinha pago {formatBRL(valor_sobreposto)} deste pedido em outra compra das mesmas fotos. Devolva
+              esse valor pelo painel do Mercado Pago.
+            </p>
+          )}
+          {pagamentos.length > 0 ? (
+            <ul className="space-y-3">{pagamentos.map((p, i) => <Pagamento key={i} p={p} comissao={Number(venda.taxa_plataforma)} />)}</ul>
+          ) : (
+            <p className="text-sm text-muted-foreground">
+              {Number(pedido.ValorTotal) === 0
+                ? 'Pedido gratuito, sem pagamento.'
+                : pedido.Status === 'pago'
+                  ? 'Este pedido foi pago antes de o sistema registrar os detalhes do pagamento.'
+                  : 'O cliente ainda não iniciou um pagamento.'}
+            </p>
+          )}
+        </section>
+
         {fotos.length > 0 && (
-          <div className="space-y-3">
-            <h2 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
-              Fotos do pedido ({fotos.length})
-            </h2>
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
+          <section className="space-y-3">
+            <h2 className="font-display text-lg">Fotos do pedido</h2>
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
               {fotos.map((f) => (
-                <div key={f.IDFotografia} className="relative rounded-lg overflow-hidden border border-border">
+                <figure key={f.IDFotografia} className="overflow-hidden rounded-lg border">
                   <SkeletonImage
                     src={f.UrlBaixa}
                     alt={`Foto ${f.IDFotografia}`}
@@ -123,13 +171,15 @@ export default function Sale() {
                     className="object-cover"
                     loading="lazy"
                   />
-                  <span className="absolute bottom-1.5 right-1.5 rounded-md bg-black/70 px-1.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-sm">
-                    R$ {f.ValorUnitario}
-                  </span>
-                </div>
+                  {!album.Lote && (
+                    <figcaption className="px-2 py-1.5 text-xs tabular-nums text-muted-foreground">
+                      {formatBRL(f.ValorUnitario)}
+                    </figcaption>
+                  )}
+                </figure>
               ))}
             </div>
-          </div>
+          </section>
         )}
       </div>
     </Layout>

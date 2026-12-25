@@ -17,6 +17,18 @@ type fotoPublicaDTO struct {
 	CriadoEm time.Time `json:"criado_em"`
 }
 
+func fotoParaPublico(f db.Fotografia) fotoPublicaDTO {
+	return fotoPublicaDTO{ID: f.ID, UrlBaixa: s3client.PublicURL(f.UrlBaixa), CriadoEm: f.CriadoEm}
+}
+
+func fotosParaPublico(fotos []db.Fotografia) []fotoPublicaDTO {
+	out := make([]fotoPublicaDTO, len(fotos))
+	for i, f := range fotos {
+		out[i] = fotoParaPublico(f)
+	}
+	return out
+}
+
 // GET /api/public/albums
 func ListPublicAlbums(w http.ResponseWriter, r *http.Request) {
 	albums, err := db.GetQueries().ListarAlbunsPublicos(r.Context())
@@ -51,25 +63,31 @@ func GetPublicAlbum(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Álbum liberado por rosto: só devolve a capa/metadados e o portão. As fotos
+	// saem apenas no unlock, para quem o rosto reconhece.
+	if album.PrivadoRosto {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"album":            comURLAlbum(album),
+			"fotos":            []fotoPublicaDTO{},
+			"papel":            "visitante",
+			"bloqueado_rosto":  true,
+			"venda_disponivel": vendaDisponivel(r.Context(), &album),
+		})
+		return
+	}
+
 	fotos, err := queries.ListarFotografiasPorAlbum(r.Context(), albumID)
-	if err != nil || fotos == nil {
-		fotos = []db.Fotografia{}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao listar fotos")
+		return
 	}
 
-	// Retorna apenas previews públicos — sem url_alta (original privada)
-	fotosPublicas := make([]fotoPublicaDTO, len(fotos))
-	for i, f := range fotos {
-		fotosPublicas[i] = fotoPublicaDTO{
-			ID:       f.ID,
-			UrlBaixa: s3client.PublicURL(f.UrlBaixa),
-			CriadoEm: f.CriadoEm,
-		}
-	}
-
+	// Apenas previews públicos — sem url_alta (original privada)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"album": comURLAlbum(album),
-		"fotos": fotosPublicas,
-		"papel": "visitante",
+		"album":            comURLAlbum(album),
+		"fotos":            fotosParaPublico(fotos),
+		"papel":            "visitante",
+		"venda_disponivel": vendaDisponivel(r.Context(), &album),
 	})
 }
 
@@ -107,7 +125,11 @@ func GetPublicPhotographer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	albums, _ := queries.ListarAlbunsPublicosPorFotografo(r.Context(), fotografoID)
+	albums, err := queries.ListarAlbunsPublicosPorFotografo(r.Context(), fotografoID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao listar álbuns")
+		return
+	}
 	if albums == nil {
 		albums = []db.Albun{}
 	}

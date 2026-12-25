@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -34,4 +35,20 @@ func CORS(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// MesmaOrigem recusa (403) alterações disparadas por outro site no navegador do
+// usuário (CSRF e login forçado). Clientes sem navegador, como o webhook do
+// Mercado Pago, não enviam esses headers e passam normalmente.
+func MesmaOrigem(next http.Handler) http.Handler {
+	p := http.NewCrossOriginProtection()
+	if err := p.AddTrustedOrigin(appOrigin()); err != nil {
+		log.Printf("[WARN] APP_URL inválida, só a própria origem será aceita: %v", err)
+	}
+	p.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":"origem não permitida"}`))
+	}))
+	return p.Handler(next)
 }

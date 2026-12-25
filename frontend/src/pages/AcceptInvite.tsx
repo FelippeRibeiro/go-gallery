@@ -1,13 +1,15 @@
-import { useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
-import { Camera, Loader2 } from 'lucide-react'
-import { toast } from 'sonner'
-import { acceptInvite } from '@/api/auth'
+import { useEffect, useState } from 'react'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { Loader2 } from 'lucide-react'
+import { acceptInvite, getInvite } from '@/api/auth'
 import { useAuth } from '@/context/AuthContext'
+import AuthLayout from '@/components/AuthLayout'
+import PasswordInput from '@/components/PasswordInput'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card'
+import { apiError } from '@/lib/format'
+import type { ConviteInfo } from '@/types'
 
 export default function AcceptInvite() {
   const [searchParams] = useSearchParams()
@@ -15,99 +17,113 @@ export default function AcceptInvite() {
   const navigate = useNavigate()
   const { loginWith } = useAuth()
 
+  const [convite, setConvite] = useState<ConviteInfo | null>(null)
+  const [erroConvite, setErroConvite] = useState('')
   const [nome, setNome] = useState('')
   const [senha, setSenha] = useState('')
+  const [erro, setErro] = useState('')
   const [loading, setLoading] = useState(false)
 
-  if (!token) {
-    return (
-      <div className="min-h-screen flex items-center justify-center p-4">
-        <Card className="w-full max-w-sm text-center">
-          <CardContent className="pt-6 space-y-2">
-            <p className="font-medium">Link inválido</p>
-            <p className="text-sm text-muted-foreground">
-              Este link de convite é inválido ou já expirou.
-            </p>
-          </CardContent>
-        </Card>
-      </div>
-    )
-  }
+  useEffect(() => {
+    if (!token) {
+      setErroConvite('O link está incompleto. Abra de novo o link que você recebeu.')
+      return
+    }
+    let cancelado = false
+    getInvite(token)
+      .then((c) => { if (!cancelado) setConvite(c) })
+      .catch((e) => { if (!cancelado) setErroConvite(apiError(e, 'Não foi possível abrir o convite. Tente de novo em instantes.')) })
+    return () => { cancelado = true }
+  }, [token])
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (!convite) return
+    setErro('')
     setLoading(true)
     try {
-      const res = await acceptInvite(token, nome, senha)
+      const dados = convite.ja_autenticado ? {} : convite.conta_existente ? { senha } : { nome, senha }
+      const res = await acceptInvite(token, dados)
       loginWith(res.user)
-      toast.success('Bem-vindo ao Go Gallery!')
-      navigate(`/albums/${res.album_id}`)
-    } catch (err: unknown) {
-      const msg =
-        (err as { response?: { data?: { error?: string } } })?.response?.data?.error ??
-        'Convite inválido ou expirado.'
-      toast.error(msg)
+      navigate(`/albums/${res.album_id}`, { replace: true })
+    } catch (err) {
+      setErro(apiError(err, 'Não foi possível aceitar o convite. Tente de novo em instantes.'))
     } finally {
       setLoading(false)
     }
   }
 
-  return (
-    <div className="min-h-screen flex items-center justify-center p-4 bg-background">
-      <div className="w-full max-w-sm space-y-6">
-        <div className="flex flex-col items-center gap-2">
-          <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-primary/10 text-primary">
-            <Camera className="h-6 w-6" />
-          </div>
-          <h1 className="text-2xl font-bold">Go Gallery</h1>
-          <p className="text-sm text-muted-foreground text-center">
-            Você foi convidado! Crie sua conta para acessar as fotos.
-          </p>
-        </div>
+  if (erroConvite) {
+    return (
+      <AuthLayout title="Convite indisponível">
+        <p role="alert" className="text-sm">{erroConvite}</p>
+        <p className="mt-2 text-sm text-muted-foreground">
+          Se você já aceitou este convite, entre na sua conta. Senão, peça um novo ao fotógrafo.
+        </p>
+        <Button asChild className="mt-5 w-full"><Link to="/login">Entrar</Link></Button>
+      </AuthLayout>
+    )
+  }
 
-        <Card>
-          <form onSubmit={submit}>
-            <CardHeader className="pb-4">
-              <CardTitle className="text-base">Criar conta de acesso</CardTitle>
-              <CardDescription>
-                Escolha um nome e uma senha para sua conta.
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="space-y-2">
-                <Label htmlFor="nome">Seu nome</Label>
-                <Input
-                  id="nome"
-                  required
-                  autoComplete="name"
-                  placeholder="Como quer ser chamado"
-                  value={nome}
-                  onChange={(e) => setNome(e.target.value)}
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="senha">Senha</Label>
-                <Input
-                  id="senha"
-                  type="password"
-                  required
-                  minLength={6}
-                  autoComplete="new-password"
-                  placeholder="Mínimo 6 caracteres"
-                  value={senha}
-                  onChange={(e) => setSenha(e.target.value)}
-                />
-              </div>
-            </CardContent>
-            <CardFooter>
-              <Button type="submit" className="w-full" disabled={loading}>
-                {loading && <Loader2 className="h-4 w-4 animate-spin" />}
-                {loading ? 'Acessando...' : 'Criar conta e ver álbum'}
-              </Button>
-            </CardFooter>
-          </form>
-        </Card>
-      </div>
-    </div>
+  if (!convite) {
+    return (
+      <AuthLayout title="Convite">
+        <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
+          <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> Abrindo o convite…
+        </p>
+      </AuthLayout>
+    )
+  }
+
+  const instrucao = convite.ja_autenticado
+    ? 'Você já está na sua conta. É só aceitar.'
+    : convite.conta_existente
+      ? 'Este e-mail já tem conta. Informe a senha para aceitar.'
+      : 'Crie sua conta para ver as fotos.'
+
+  return (
+    <AuthLayout
+      title={convite.album_titulo}
+      description={`Você foi convidado para este álbum. ${instrucao}`}
+    >
+      <form onSubmit={submit} className="space-y-5">
+        <div className="space-y-2">
+          <Label htmlFor="email">E-mail</Label>
+          <Input id="email" type="email" autoComplete="username" readOnly value={convite.email} />
+        </div>
+        {!convite.conta_existente && (
+          <div className="space-y-2">
+            <Label htmlFor="nome">Nome</Label>
+            <Input id="nome" required maxLength={120} autoComplete="name" value={nome} onChange={(e) => setNome(e.target.value)} />
+          </div>
+        )}
+        {!convite.ja_autenticado && (
+          <div className="space-y-2">
+            <Label htmlFor="senha">Senha</Label>
+            <PasswordInput
+              id="senha"
+              required
+              minLength={convite.conta_existente ? undefined : 6}
+              maxLength={convite.conta_existente ? undefined : 72}
+              autoComplete={convite.conta_existente ? 'current-password' : 'new-password'}
+              value={senha}
+              onChange={(e) => setSenha(e.target.value)}
+            />
+            {convite.conta_existente ? (
+              <Link to="/forgot-password" className="inline-block rounded-sm py-1 text-sm text-primary underline-offset-4 hover:underline">
+                Esqueci minha senha
+              </Link>
+            ) : (
+              <p className="text-xs text-muted-foreground">Pelo menos 6 caracteres.</p>
+            )}
+          </div>
+        )}
+        {erro && <p role="alert" className="text-sm text-destructive">{erro}</p>}
+        <Button type="submit" className="w-full" disabled={loading}>
+          {loading && <Loader2 className="animate-spin" />}
+          {convite.conta_existente ? 'Aceitar e ver álbum' : 'Criar conta e ver álbum'}
+        </Button>
+      </form>
+    </AuthLayout>
   )
 }

@@ -5,14 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
-	"strings"
+	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/FelippeRibeiro/go-gallery/internal/db"
 	"github.com/FelippeRibeiro/go-gallery/internal/middleware"
+	"github.com/FelippeRibeiro/go-gallery/internal/plataforma"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -47,14 +46,56 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-// clientIP extrai o IP do cliente do RemoteAddr (sem confiar em headers
-// encaminhados, que são forjáveis).
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
+// hashFicticio é comparado quando a conta não existe, para que o tempo de
+// resposta não revele quais e-mails têm cadastro.
+var hashFicticio = sync.OnceValue(func() []byte {
+	h, _ := bcrypt.GenerateFromPassword([]byte("conta inexistente"), bcrypt.DefaultCost)
+	return h
+})
+
+// conferirSenha devolve a conta cuja senha confere. Há mais de uma candidata
+// apenas quando contas antigas diferem só pela caixa das letras do e-mail.
+func conferirSenha(contas []db.Usuario, senha string) (db.Usuario, bool) {
+	comparou := false
+	for _, u := range contas {
+		if !u.SenhaHash.Valid {
+			continue
+		}
+		comparou = true
+		if bcrypt.CompareHashAndPassword([]byte(u.SenhaHash.String), []byte(senha)) == nil {
+			return u, true
+		}
 	}
-	return host
+	if !comparou {
+		_ = bcrypt.CompareHashAndPassword(hashFicticio(), []byte(senha))
+	}
+	return db.Usuario{}, false
+}
+
+// iniciarSessao grava o cookie de autenticação. Em caso de erro já responde ao
+// cliente e devolve false.
+func iniciarSessao(w http.ResponseWriter, u db.Usuario) bool {
+	token, err := middleware.GenerateToken(u)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao gerar token")
+		return false
+	}
+	middleware.SetTokenCookie(w, token)
+	return true
+}
+
+// usuarioDaSessao devolve o ID do usuário do cookie, ou 0 se não houver sessão
+// válida. Serve para rotas públicas em que estar logado é opcional.
+func usuarioDaSessao(r *http.Request) int64 {
+	c, err := r.Cookie(middleware.TokenCookieName)
+	if err != nil {
+		return 0
+	}
+	u, err := middleware.ValidarSessao(r.Context(), c.Value)
+	if err != nil {
+		return 0
+	}
+	return u.ID
 }
 
 // POST /api/auth/register
@@ -63,17 +104,55 @@ func Register(w http.ResponseWriter, r *http.Request) {
 		Nome  string `json:"nome"`
 		Email string `json:"email"`
 		Senha string `json:"senha"`
+		Tipo  string `json:"tipo"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "corpo inválido")
+	if !lerJSON(w, r, &req) {
 		return
 	}
-	if req.Nome == "" || req.Email == "" || req.Senha == "" {
-		writeError(w, http.StatusBadRequest, "nome, email e senha são obrigatórios")
+	nome, err := validarTexto("nome", req.Nome, maxNomeLen, true)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if utf8.RuneCountInString(req.Senha) < minSenhaLen {
-		writeError(w, http.StatusBadRequest, msgSenhaCurta)
+	email, err := validarEmail(req.Email)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := validarSenha(req.Senha); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// Sem o campo, mantém o comportamento original da API (fotógrafo). O tipo
+	// admin nunca pode ser escolhido no cadastro.
+	cfg := plataforma.Atual(r.Context())
+	if req.Tipo == "" {
+		req.Tipo = "fotografo"
+		if !cfg.SaaS() {
+			req.Tipo = "cliente"
+		}
+	}
+	if req.Tipo != "fotografo" && req.Tipo != "cliente" {
+		writeError(w, http.StatusBadRequest, "tipo de conta inválido")
+		return
+	}
+	if (req.Tipo == "fotografo" && !(cfg.SaaS() && cfg.CadastroFotografos)) || (req.Tipo == "cliente" && !cfg.CadastroClientes) {
+		writeError(w, http.StatusForbidden, "o cadastro está fechado no momento")
+		return
+	}
+	if !limiteCadastro.permitir(middleware.IP(r)) {
+		writeError(w, http.StatusTooManyRequests, msgMuitasTentativas)
+		return
+	}
+
+	queries := db.GetQueries()
+	existe, err := queries.ExisteEmail(r.Context(), email)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao criar conta")
+		return
+	}
+	if existe {
+		writeError(w, http.StatusConflict, "email já cadastrado")
 		return
 	}
 
@@ -82,28 +161,27 @@ func Register(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "erro ao processar senha")
 		return
 	}
+	senhaHash := sql.NullString{String: string(hash), Valid: true}
 
-	queries := db.GetQueries()
-	user, err := queries.CriarFotografo(r.Context(), db.CriarFotografoParams{
-		Nome:      req.Nome,
-		Email:     req.Email,
-		SenhaHash: sql.NullString{String: string(hash), Valid: true},
-	})
-	if err != nil {
+	var user db.Usuario
+	if req.Tipo == "cliente" {
+		user, err = queries.CriarCliente(r.Context(), db.CriarClienteParams{Nome: nome, Email: email, SenhaHash: senhaHash})
+	} else {
+		user, err = queries.CriarFotografo(r.Context(), db.CriarFotografoParams{Nome: nome, Email: email, SenhaHash: senhaHash})
+	}
+	if db.ViolouUnicidade(err) {
 		writeError(w, http.StatusConflict, "email já cadastrado")
 		return
 	}
-
-	token, err := middleware.GenerateToken(user.ID, "fotografo")
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "erro ao gerar token")
+		writeError(w, http.StatusInternalServerError, "erro ao criar conta")
 		return
 	}
 
-	middleware.SetTokenCookie(w, token)
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"user": toUserDTO(user),
-	})
+	if !iniciarSessao(w, user) {
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"user": toUserDTO(user)})
 }
 
 // POST /api/auth/login
@@ -112,123 +190,200 @@ func Login(w http.ResponseWriter, r *http.Request) {
 		Email string `json:"email"`
 		Senha string `json:"senha"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "corpo inválido")
+	if !lerJSON(w, r, &req) {
 		return
 	}
 
 	// Proteção contra força bruta: limita tentativas por IP+email; um login
 	// correto zera o contador.
-	limiterKey := clientIP(r) + "|" + strings.ToLower(req.Email)
+	limiterKey := middleware.IP(r) + "|" + normalizarEmail(req.Email)
 	if !middleware.LoginAllowed(limiterKey) {
 		writeError(w, http.StatusTooManyRequests, "muitas tentativas de login — tente novamente em alguns minutos")
 		return
 	}
 
-	queries := db.GetQueries()
-	user, err := queries.ObterUsuarioPorEmail(r.Context(), req.Email)
+	contas, err := db.GetQueries().ListarUsuariosPorEmail(r.Context(), req.Email)
 	if err != nil {
-		writeError(w, http.StatusUnauthorized, "credenciais inválidas")
+		writeError(w, http.StatusInternalServerError, "erro ao entrar")
 		return
 	}
-
-	if !user.SenhaHash.Valid {
-		writeError(w, http.StatusUnauthorized, "credenciais inválidas")
-		return
-	}
-	if err := bcrypt.CompareHashAndPassword([]byte(user.SenhaHash.String), []byte(req.Senha)); err != nil {
+	user, ok := conferirSenha(contas, req.Senha)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "credenciais inválidas")
 		return
 	}
 	middleware.LoginSucceeded(limiterKey)
 
-	tipo := fmt.Sprintf("%v", user.Tipo)
-	token, err := middleware.GenerateToken(user.ID, tipo)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "erro ao gerar token")
+	if !iniciarSessao(w, user) {
 		return
 	}
+	writeJSON(w, http.StatusOK, map[string]any{"user": toUserDTO(user)})
+}
 
-	middleware.SetTokenCookie(w, token)
+// conviteValido carrega um convite que ainda pode ser aceito e o seu álbum. Em
+// caso de erro já responde ao cliente e devolve false.
+func conviteValido(w http.ResponseWriter, r *http.Request, token string) (db.Convite, db.Albun, bool) {
+	queries := db.GetQueries()
+	convite, err := queries.ObterConvitePorToken(r.Context(), token)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "convite não encontrado")
+		return db.Convite{}, db.Albun{}, false
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao buscar convite")
+		return db.Convite{}, db.Albun{}, false
+	}
+	if convite.UsedAt.Valid {
+		writeError(w, http.StatusGone, "convite já utilizado")
+		return db.Convite{}, db.Albun{}, false
+	}
+	if time.Now().After(convite.ExpiresAt) {
+		writeError(w, http.StatusGone, "convite expirado")
+		return db.Convite{}, db.Albun{}, false
+	}
+	album, err := queries.ObterAlbumPorID(r.Context(), convite.IDAlbum)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusGone, "este álbum não está mais disponível")
+		return db.Convite{}, db.Albun{}, false
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao buscar convite")
+		return db.Convite{}, db.Albun{}, false
+	}
+	return convite, album, true
+}
+
+func contaDaSessao(contas []db.Usuario, sessao int64) (db.Usuario, bool) {
+	for _, u := range contas {
+		if u.ID == sessao {
+			return u, true
+		}
+	}
+	return db.Usuario{}, false
+}
+
+// POST /api/auth/invite — dados que a página de aceite precisa. Só responde a
+// quem tem um token válido, então não serve para descobrir quem tem conta. O
+// token vai no corpo para não aparecer em logs de acesso.
+func GetInvite(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Token string `json:"token"`
+	}
+	if !lerJSON(w, r, &req) {
+		return
+	}
+	if !limiteConsultaConv.permitir(middleware.IP(r)) {
+		writeError(w, http.StatusTooManyRequests, msgMuitasTentativas)
+		return
+	}
+	convite, album, ok := conviteValido(w, r, req.Token)
+	if !ok {
+		return
+	}
+	contas, err := db.GetQueries().ListarUsuariosPorEmail(r.Context(), convite.Email)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao buscar convite")
+		return
+	}
+	_, logado := contaDaSessao(contas, usuarioDaSessao(r))
 	writeJSON(w, http.StatusOK, map[string]any{
-		"user": toUserDTO(user),
+		"email":           convite.Email,
+		"album_titulo":    album.Titulo,
+		"conta_existente": len(contas) > 0,
+		"ja_autenticado":  logado,
 	})
 }
 
 // POST /api/auth/accept-invite
+//
+// O token prova apenas que alguém recebeu o convite, e o fotógrafo que o criou
+// também pode conhecê-lo. Por isso, se o e-mail já tem conta, é preciso estar
+// logado nela ou informar a senha dela; o token sozinho nunca abre sessão.
 func AcceptInvite(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Token string `json:"token"`
 		Nome  string `json:"nome"`
 		Senha string `json:"senha"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "corpo inválido")
+	if !lerJSON(w, r, &req) {
 		return
 	}
-	if req.Token == "" || req.Nome == "" || req.Senha == "" {
-		writeError(w, http.StatusBadRequest, "token, nome e senha são obrigatórios")
+	if req.Token == "" {
+		writeError(w, http.StatusBadRequest, "token é obrigatório")
 		return
 	}
-	if utf8.RuneCountInString(req.Senha) < minSenhaLen {
-		writeError(w, http.StatusBadRequest, msgSenhaCurta)
+	if !limiteAceiteIP.permitir(middleware.IP(r)) {
+		writeError(w, http.StatusTooManyRequests, msgMuitasTentativas)
+		return
+	}
+	convite, _, ok := conviteValido(w, r, req.Token)
+	if !ok {
 		return
 	}
 
 	queries := db.GetQueries()
-	convite, err := queries.ObterConvitePorToken(r.Context(), req.Token)
+	contas, err := queries.ListarUsuariosPorEmail(r.Context(), convite.Email)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "convite não encontrado")
-		return
-	}
-	if convite.UsedAt.Valid {
-		writeError(w, http.StatusGone, "convite já utilizado")
-		return
-	}
-	if time.Now().After(convite.ExpiresAt) {
-		writeError(w, http.StatusGone, "convite expirado")
-		return
-	}
-
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Senha), bcrypt.DefaultCost)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "erro ao processar senha")
-		return
-	}
-
-	// Check if user already exists with this email
-	existingUser, err := queries.ObterUsuarioPorEmail(r.Context(), convite.Email)
-	var user db.Usuario
-	if err == nil {
-		// User already exists — just associate with album
-		user = existingUser
-	} else if errors.Is(err, sql.ErrNoRows) {
-		user, err = queries.CriarCliente(r.Context(), db.CriarClienteParams{
-			Nome:      req.Nome,
-			Email:     convite.Email,
-			SenhaHash: sql.NullString{String: string(hash), Valid: true},
-		})
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "erro ao criar conta")
-			return
-		}
-	} else {
 		writeError(w, http.StatusInternalServerError, "erro interno")
 		return
 	}
 
-	queries.AssociarClienteAlbum(r.Context(), user.ID, convite.IDAlbum) //nolint:errcheck
-	queries.MarcarConviteUsado(r.Context(), req.Token)                  //nolint:errcheck
+	var user db.Usuario
+	if len(contas) > 0 {
+		user, ok = contaDaSessao(contas, usuarioDaSessao(r))
+		if !ok {
+			// Limite por e-mail, e não por convite: revogar e recriar o convite
+			// não pode render novas tentativas contra a mesma conta.
+			chave := normalizarEmail(convite.Email)
+			if !limiteAceiteConvite.permitir(chave) {
+				writeError(w, http.StatusTooManyRequests, msgMuitasTentativas)
+				return
+			}
+			// 403 e não 401: o frontend trata 401 como sessão expirada.
+			if user, ok = conferirSenha(contas, req.Senha); !ok {
+				writeError(w, http.StatusForbidden, "este e-mail já tem conta — informe a senha correta dela para aceitar o convite")
+				return
+			}
+			limiteAceiteConvite.limpar(chave)
+		}
+	} else {
+		nome, err := validarTexto("nome", req.Nome, maxNomeLen, true)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := validarSenha(req.Senha); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		hash, err := bcrypt.GenerateFromPassword([]byte(req.Senha), bcrypt.DefaultCost)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "erro ao processar senha")
+			return
+		}
+		user = db.Usuario{
+			Nome:      nome,
+			Email:     normalizarEmail(convite.Email),
+			SenhaHash: sql.NullString{String: string(hash), Valid: true},
+		}
+	}
 
-	// Usa o tipo real do usuário: se o e-mail convidado já pertencia a uma
-	// conta existente, o token não pode rebaixá-la para 'cliente'.
-	token, err := middleware.GenerateToken(user.ID, fmt.Sprintf("%v", user.Tipo))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "erro ao gerar token")
+	user, err = queries.AceitarConvite(r.Context(), convite.ID, user)
+	switch {
+	case errors.Is(err, db.ErrConviteIndisponivel):
+		writeError(w, http.StatusGone, "este convite não está mais disponível")
+		return
+	case db.ViolouUnicidade(err):
+		writeError(w, http.StatusConflict, "não foi possível criar a conta com este e-mail")
+		return
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "erro ao aceitar convite")
 		return
 	}
 
-	middleware.SetTokenCookie(w, token)
+	if !iniciarSessao(w, user) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user":     toUserDTO(user),
 		"album_id": convite.IDAlbum,

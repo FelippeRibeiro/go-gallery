@@ -1,6 +1,6 @@
 -- name: CriarAlbum :one
-INSERT INTO albuns (titulo, descricao, data_evento, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+INSERT INTO albuns (titulo, descricao, data_evento, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, busca_facial, privado_rosto)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 RETURNING *;
 
 -- name: ListarAlbunsPorFotografo :many
@@ -21,12 +21,17 @@ ORDER BY a.criado_em DESC;
 
 -- name: ListarAlbunsPublicos :many
 SELECT * FROM albuns
-WHERE publico = TRUE AND ativo = TRUE
+WHERE publico = TRUE AND ativo = TRUE AND privado_rosto = FALSE
+  AND EXISTS (SELECT 1 FROM usuarios u WHERE u.id = albuns.id_fotografo AND u.ativo)
 ORDER BY criado_em DESC;
 
 -- name: ObterAlbumPublico :one
+-- Álbuns públicos e também os liberados por rosto: estes precisam ser abertos
+-- por link para mostrar o portão de reconhecimento (as fotos só saem no unlock).
 SELECT * FROM albuns
-WHERE id = $1 AND publico = TRUE AND ativo = TRUE;
+WHERE albuns.id = $1 AND albuns.ativo = TRUE
+  AND (albuns.publico = TRUE OR albuns.privado_rosto = TRUE)
+  AND EXISTS (SELECT 1 FROM usuarios u WHERE u.id = albuns.id_fotografo AND u.ativo);
 
 -- name: atualizarPublicoAlbum :one
 UPDATE albuns SET publico = $2 WHERE id = $1
@@ -45,14 +50,14 @@ ORDER BY a.criado_em DESC;
 
 -- name: ListarAlbunsPublicosPorFotografo :many
 SELECT * FROM albuns
-WHERE publico = TRUE AND ativo = TRUE AND id_fotografo = $1
+WHERE publico = TRUE AND ativo = TRUE AND privado_rosto = FALSE AND id_fotografo = $1
 ORDER BY criado_em DESC;
 
 -- ─── Fotografias ──────────────────────────────────────────────────────────────
 
 -- name: CriarFotografia :one
-INSERT INTO fotografias (url_alta, url_baixa, descricao, id_fotografo, id_album, valor_unitario)
-VALUES ($1, $2, $3, $4, $5, $6)
+INSERT INTO fotografias (url_alta, url_baixa, descricao, id_fotografo, id_album, valor_unitario, tamanho)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
 RETURNING *;
 
 -- name: ObterFotografiaPorID :one

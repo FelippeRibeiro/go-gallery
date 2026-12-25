@@ -6,21 +6,23 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/google/uuid"
 )
 
 const BucketName = "go-gallery"
 
-// getEndpoint retorna o endpoint usado nas URLs públicas entregues ao
+// PublicEndpoint retorna o endpoint usado nas URLs públicas entregues ao
 // navegador. Dentro do Docker o SDK fala com o MinIO via rede interna
 // (S3_ENDPOINT=http://minio:9000), mas o navegador só alcança o host —
 // S3_PUBLIC_ENDPOINT permite separar os dois; sem ela, vale o S3_ENDPOINT.
-func getEndpoint() string {
+func PublicEndpoint() string {
 	if ep := os.Getenv("S3_PUBLIC_ENDPOINT"); ep != "" {
 		return ep
 	}
@@ -41,13 +43,24 @@ func EnsureBucket(ctx context.Context) error {
 	return err
 }
 
+// cacheControlPublico define o cache dos objetos públicos. Previews têm um UUID na
+// key e nunca mudam. Capa e avatar são regravados na mesma key: o navegador guarda
+// a cópia, mas confirma pelo ETag antes de usar (304 sem corpo se não mudou).
+func cacheControlPublico(key string) string {
+	if b := path.Base(key); strings.HasPrefix(b, "preview") || strings.HasPrefix(b, "logo-") {
+		return "public, max-age=31536000, immutable"
+	}
+	return "public, no-cache"
+}
+
 func UploadPublic(ctx context.Context, key string, body []byte, contentType string) error {
 	_, err := ObterS3Client().PutObject(ctx, &s3.PutObjectInput{
-		Bucket:      aws.String(BucketName),
-		Key:         aws.String(key),
-		Body:        bytes.NewReader(body),
-		ContentType: aws.String(contentType),
-		ACL:         types.ObjectCannedACLPublicRead,
+		Bucket:       aws.String(BucketName),
+		Key:          aws.String(key),
+		Body:         bytes.NewReader(body),
+		ContentType:  aws.String(contentType),
+		CacheControl: aws.String(cacheControlPublico(key)),
+		ACL:          types.ObjectCannedACLPublicRead,
 	})
 	return err
 }
@@ -65,7 +78,7 @@ func UploadPrivate(ctx context.Context, key string, body []byte, contentType str
 
 // ObjectURL returns the public URL for a given S3 key.
 func ObjectURL(key string) string {
-	return fmt.Sprintf("%s/%s/%s", getEndpoint(), BucketName, key)
+	return fmt.Sprintf("%s/%s/%s", PublicEndpoint(), BucketName, key)
 }
 
 // PublicURL builds the public URL from a value stored in the database.
@@ -98,9 +111,24 @@ func DeleteObject(ctx context.Context, key string) error {
 	return err
 }
 
-// AlbumCoverKey returns the S3 key for an album's cover image.
-func AlbumCoverKey(albumID int64) string {
-	return fmt.Sprintf("albums/%d/cover.jpg", albumID)
+// NovaCapaKey gera a key de uma capa. A parte aleatória impede que alguém
+// descubra a capa de um álbum privado a partir do ID, que é sequencial.
+func NovaCapaKey(albumID int64) string {
+	return fmt.Sprintf("albums/%d/cover-%s.jpg", albumID, uuid.NewString())
+}
+
+// CapaAntiga informa se a key é do formato antigo (cover.jpg), adivinhável.
+func CapaAntiga(key string) bool { return strings.HasSuffix(key, "/cover.jpg") }
+
+// CopiarPublico copia um objeto do bucket para outra key.
+func CopiarPublico(ctx context.Context, origem, destino string) error {
+	_, err := ObterS3Client().CopyObject(ctx, &s3.CopyObjectInput{
+		Bucket:     aws.String(BucketName),
+		CopySource: aws.String(BucketName + "/" + origem),
+		Key:        aws.String(destino),
+		ACL:        types.ObjectCannedACLPublicRead,
+	})
+	return err
 }
 
 // KeyFromURL extracts the S3 object key from a stored value.
@@ -159,8 +187,9 @@ func EnsurePublicReadPolicy(ctx context.Context) error {
 			"Action": ["s3:GetObject"],
 			"Resource": [
 				"arn:aws:s3:::go-gallery/albums/*/preview-*.jpg",
-				"arn:aws:s3:::go-gallery/albums/*/cover.jpg",
-				"arn:aws:s3:::go-gallery/profiles/*/avatar.jpg"
+				"arn:aws:s3:::go-gallery/albums/*/cover-*.jpg",
+				"arn:aws:s3:::go-gallery/profiles/*/avatar.jpg",
+				"arn:aws:s3:::go-gallery/marca/logo-*.png"
 			]
 		}]
 	}`
@@ -169,4 +198,13 @@ func EnsurePublicReadPolicy(ctx context.Context) error {
 		Policy: aws.String(policy),
 	})
 	return err
+}
+
+// Tamanho devolve quantos bytes o objeto ocupa.
+func Tamanho(ctx context.Context, key string) (int64, error) {
+	out, err := ObterS3Client().HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(BucketName), Key: aws.String(key)})
+	if err != nil {
+		return 0, err
+	}
+	return aws.ToInt64(out.ContentLength), nil
 }

@@ -2,119 +2,162 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"sort"
 
 	"github.com/FelippeRibeiro/go-gallery/internal/db"
 )
 
-var schemaMigrationSQL = `
+const dirMigrations = "db/schema"
+
+// chaveLock identifica o advisory lock das migrations (valor arbitrário e fixo).
+const chaveLock = 727274001
+
+const schemaMigrationSQL = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
     id BIGSERIAL PRIMARY KEY,
-		filename TEXT NOT NULL,
+    filename TEXT NOT NULL,
     created_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 `
 
 func main() {
+	if len(os.Args) != 2 {
+		log.Fatal("Uso: migrations <up|reset>")
+	}
 
-	args := os.Args[1:]
-
-	switch args[0] {
-	case "up":
-		up()
-	case "reset":
-		reset()
-	default:
-		log.Fatalf("Comando inválido: %v", args[0])
+	comandos := map[string]func(context.Context, *sql.Conn) error{
+		"up": func(ctx context.Context, conn *sql.Conn) error {
+			return up(ctx, conn, dirMigrations)
+		},
+		"reset": reset,
+	}
+	comando, ok := comandos[os.Args[1]]
+	if !ok {
+		log.Fatalf("Comando inválido: %v (use up ou reset)", os.Args[1])
+	}
+	if err := executar(context.Background(), comando); err != nil {
+		log.Fatalf("Erro: %v", err)
 	}
 }
 
-func up() {
-	_, conn, err := db.NewConn()
+// executar abre a conexão e roda o comando sob um advisory lock, para que duas
+// instâncias subindo ao mesmo tempo não apliquem a mesma migration. O lock é da
+// sessão: tudo roda na mesma conexão e ele é liberado mesmo se o processo morrer.
+func executar(ctx context.Context, comando func(context.Context, *sql.Conn) error) (err error) {
+	_, pool, err := db.NewConn()
 	if err != nil {
-		log.Fatalf("Erro ao conectar ao banco de dados: %v", err)
+		return err
 	}
+	defer pool.Close()
 
+	conn, err := pool.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("obter conexão: %w", err)
+	}
 	defer conn.Close()
-	_, err = conn.ExecContext(context.Background(), schemaMigrationSQL)
-	if err != nil {
-		log.Fatalf("Erro ao criar tabela de schema migrations: %v", err)
+
+	if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", chaveLock); err != nil {
+		return fmt.Errorf("obter lock das migrations: %w", err)
+	}
+	defer func() {
+		if _, errLock := conn.ExecContext(ctx, "SELECT pg_advisory_unlock($1)", chaveLock); errLock != nil {
+			err = errors.Join(err, fmt.Errorf("liberar lock das migrations: %w", errLock))
+		}
+	}()
+
+	return comando(ctx, conn)
+}
+
+// up aplica, em ordem alfabética, as migrations ainda não registradas.
+func up(ctx context.Context, conn *sql.Conn, dir string) error {
+	if _, err := conn.ExecContext(ctx, schemaMigrationSQL); err != nil {
+		return fmt.Errorf("criar tabela schema_migrations: %w", err)
 	}
 
-	arquivos, err := os.ReadDir("db/schema")
+	arquivos, err := filepath.Glob(filepath.Join(dir, "*.sql"))
 	if err != nil {
-		log.Fatalf("Erro ao ler diretório de migrations: %v", err)
+		return fmt.Errorf("listar migrations: %w", err)
 	}
+	if len(arquivos) == 0 {
+		return fmt.Errorf("nenhuma migration encontrada em %s", dir)
+	}
+	sort.Strings(arquivos)
 
-	var nomesArquivos []string
-
+	aplicadas := 0
 	for _, arquivo := range arquivos {
-		if arquivo.IsDir() {
+		nome := filepath.Base(arquivo)
+		var existe bool
+		err := conn.QueryRowContext(ctx,
+			"SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE filename = $1)", nome).Scan(&existe)
+		if err != nil {
+			return fmt.Errorf("verificar migration %s: %w", nome, err)
+		}
+		if existe {
 			continue
 		}
-		nomesArquivos = append(nomesArquivos, arquivo.Name())
+		if err := aplicar(ctx, conn, arquivo, nome); err != nil {
+			return fmt.Errorf("migration %s: %w", nome, err)
+		}
+		fmt.Println("Migration aplicada:", nome)
+		aplicadas++
 	}
-
-	sort.Strings(nomesArquivos)
-	fmt.Println(nomesArquivos)
-
-	for _, arquivo := range nomesArquivos {
-
-		rows, err := conn.QueryContext(context.Background(), "SELECT 1 FROM schema_migrations WHERE filename = $1", arquivo)
-		if err != nil {
-			log.Fatalf("Erro ao verificar se a migration existe: %v", err)
-		}
-		if rows.Next() {
-			fmt.Println("Migration " + arquivo + " já executada")
-			continue
-		}
-
-		fmt.Println("Executando migration:", arquivo)
-		sql, err := os.ReadFile(fmt.Sprintf("db/schema/%s", arquivo))
-		if err != nil {
-			log.Fatalf("Erro ao ler arquivo de migration: %v", err)
-		}
-		fmt.Println(string(sql))
-
-		tx, err := conn.BeginTx(context.Background(), nil)
-		if err != nil {
-			log.Fatalf("Erro ao iniciar transação: %v", err)
-		}
-		_, err = tx.ExecContext(context.Background(), string(sql))
-		if err != nil {
-			log.Fatalf("Erro ao executar migration: %v", err)
-			if err := tx.Rollback(); err != nil {
-				log.Fatalf("Erro ao executar rollback: %v", err)
-			}
-
-		}
-		if err := tx.Commit(); err != nil {
-			log.Fatalf("Erro ao executar commit: %v", err)
-		}
-		fmt.Println("Migration executada com sucesso")
-		_, err = conn.ExecContext(context.Background(), "INSERT INTO schema_migrations (filename) VALUES ($1)", arquivo)
-		if err != nil {
-			log.Fatalf("Erro ao inserir migration no banco de dados: %v", err)
-		}
-		fmt.Println("Migration inserida com sucesso")
-	}
-
+	fmt.Printf("Migrations: %d aplicada(s), %d já registrada(s)\n", aplicadas, len(arquivos)-aplicadas)
+	return nil
 }
-func reset() {
-	_, conn, err := db.NewConn()
-	if err != nil {
-		log.Fatalf("Erro ao conectar ao banco de dados: %v", err)
-	}
-	defer conn.Close()
 
-	rows, err := conn.QueryContext(context.Background(), `
-		SELECT tablename FROM pg_tables WHERE schemaname = 'public'
-	`)
+// aplicar executa a migration e a registra na mesma transação: ou as duas coisas
+// acontecem, ou nenhuma.
+func aplicar(ctx context.Context, conn *sql.Conn, arquivo, nome string) error {
+	conteudo, err := os.ReadFile(arquivo)
 	if err != nil {
-		log.Fatalf("Erro ao listar tabelas: %v", err)
+		return err
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("iniciar transação: %w", err)
+	}
+	defer tx.Rollback() // sem efeito após o Commit
+
+	if _, err := tx.ExecContext(ctx, string(conteudo)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO schema_migrations (filename) VALUES ($1)", nome); err != nil {
+		return fmt.Errorf("registrar: %w", err)
+	}
+	return tx.Commit()
+}
+
+// reset apaga TODAS as tabelas do schema public.
+func reset(ctx context.Context, conn *sql.Conn) error {
+	tabelas, err := listarTabelas(ctx, conn)
+	if err != nil {
+		return fmt.Errorf("listar tabelas: %w", err)
+	}
+	if len(tabelas) == 0 {
+		fmt.Println("Nenhuma tabela encontrada")
+		return nil
+	}
+
+	fmt.Println("Tabelas encontradas:", tabelas)
+	for _, tabela := range tabelas {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS public.%q CASCADE`, tabela)); err != nil {
+			return fmt.Errorf("deletar tabela %s: %w", tabela, err)
+		}
+		fmt.Printf("Tabela %s deletada\n", tabela)
+	}
+	return nil
+}
+
+func listarTabelas(ctx context.Context, conn *sql.Conn) ([]string, error) {
+	rows, err := conn.QueryContext(ctx, "SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -122,26 +165,9 @@ func reset() {
 	for rows.Next() {
 		var nome string
 		if err := rows.Scan(&nome); err != nil {
-			log.Fatalf("Erro ao ler tabela: %v", err)
+			return nil, err
 		}
 		tabelas = append(tabelas, nome)
 	}
-	if err := rows.Err(); err != nil {
-		log.Fatalf("Erro ao iterar tabelas: %v", err)
-	}
-
-	if len(tabelas) == 0 {
-		fmt.Println("Nenhuma tabela encontrada")
-		return
-	}
-
-	fmt.Println("Tabelas encontradas:", tabelas)
-
-	for _, tabela := range tabelas {
-		query := fmt.Sprintf(`DROP TABLE IF EXISTS public.%q CASCADE`, tabela)
-		if _, err := conn.ExecContext(context.Background(), query); err != nil {
-			log.Fatalf("Erro ao deletar tabela %s: %v", tabela, err)
-		}
-		fmt.Printf("Tabela %s deletada\n", tabela)
-	}
+	return tabelas, rows.Err()
 }

@@ -5,6 +5,8 @@ import * as authApi from '@/api/auth'
 interface AuthContextType {
   user: User | null
   isAuthenticated: boolean
+  /** true enquanto a sessão do cookie ainda não foi conferida (ex.: aba nova). */
+  checking: boolean
   login: (email: string, senha: string) => Promise<void>
   register: (nome: string, email: string, senha: string) => Promise<void>
   loginWith: (user: User) => void
@@ -27,6 +29,7 @@ function readStoredUser(): User | null {
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(readStoredUser)
+  const [checking, setChecking] = useState(() => readStoredUser() === null)
 
   const persist = (u: User) => {
     sessionStorage.setItem('user', JSON.stringify(u))
@@ -43,7 +46,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     authApi
       .me()
       .then((u) => persist(u))
-      .catch(() => clear())
+      .catch((e) => {
+        // Só um 401 encerra a sessão; falha de rede não desloga ninguém.
+        if (e?.response?.status === 401) clear()
+      })
+      .finally(() => setChecking(false))
   }, [])
 
   useEffect(() => {
@@ -70,7 +77,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   return (
-    <AuthContext.Provider value={{ user, isAuthenticated: !!user, login, register, loginWith, logout }}>
+    <AuthContext.Provider value={{ user, isAuthenticated: !!user, checking, login, register, loginWith, logout }}>
       {children}
     </AuthContext.Provider>
   )
