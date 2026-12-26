@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/FelippeRibeiro/go-gallery/internal/config"
 	"github.com/FelippeRibeiro/go-gallery/internal/db"
 	"github.com/FelippeRibeiro/go-gallery/internal/facial"
 	"github.com/FelippeRibeiro/go-gallery/internal/handler"
@@ -27,11 +28,15 @@ func main() {
 	// Sem JWT_SECRET o middleware cai num segredo de desenvolvimento conhecido,
 	// que permitiria forjar tokens. Aceitável só em dev — em produção
 	// (COOKIE_SECURE=true) é erro fatal.
+	// Em produção (COOKIE_SECURE=true), recusa subir com segredos de exemplo do
+	// repositório ou sem a assinatura do webhook — são falhas de segurança.
+	if probs := config.ProblemasDeProducao(os.Getenv); len(probs) > 0 {
+		log.Fatal("configuração de produção insegura:\n  - " + strings.Join(probs, "\n  - "))
+	}
+	for _, aviso := range config.AvisosDeProducao(os.Getenv) {
+		log.Println("[WARN] " + aviso)
+	}
 	if os.Getenv("JWT_SECRET") == "" {
-		secure := strings.ToLower(os.Getenv("COOKIE_SECURE"))
-		if secure == "true" || secure == "1" {
-			log.Fatal("JWT_SECRET é obrigatório em produção (COOKIE_SECURE=true)")
-		}
 		log.Println("[WARN] JWT_SECRET não definido — usando segredo de desenvolvimento INSEGURO")
 	}
 

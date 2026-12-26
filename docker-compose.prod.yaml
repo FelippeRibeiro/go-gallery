@@ -1,0 +1,15 @@
+# Produção atrás do nginx: nada fica exposto na internet, só em 127.0.0.1.
+# Na VPS, copie para docker-compose.override.yaml: o docker compose lê sozinho.
+services:
+  app:
+    environment:
+      TRUST_PROXY: "true" # o nginx informa o IP do visitante
+    ports: !override
+      - "127.0.0.1:8085:${PORT:-8080}"
+  go-gallery-db:
+    restart: unless-stopped
+    ports: !reset []
+  minio:
+    restart: unless-stopped
+    ports: !override
+      - "127.0.0.1:9010:9000"

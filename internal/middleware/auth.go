@@ -77,7 +77,8 @@ func tokenFromRequest(r *http.Request) string {
 type Claims struct {
 	UserID int64  `json:"user_id"`
 	Tipo   string `json:"tipo"`
-	Senha  string `json:"sv"` // marca da senha vigente no login (ver marcaSenha)
+	Senha  string `json:"sv"`   // marca da senha vigente no login (ver marcaSenha)
+	Versao int64  `json:"sver"` // versão de sessão; o logout incrementa e invalida
 	jwt.RegisteredClaims
 }
 
@@ -117,7 +118,27 @@ func ValidarSessao(ctx context.Context, tokenStr string) (db.Usuario, error) {
 	if !hmac.Equal([]byte(claims.Senha), []byte(marcaSenha(u))) {
 		return db.Usuario{}, ErrSessaoInvalida
 	}
+	// O logout incrementa a versão de sessão do usuário: um token de versão
+	// anterior foi encerrado no servidor, mesmo que o cookie ainda exista.
+	if claims.Versao != u.SessaoVersao {
+		return db.Usuario{}, ErrSessaoInvalida
+	}
 	return u, nil
+}
+
+// UsuarioDoToken devolve o id do usuário no token da requisição, sem conferir a
+// conta no banco. Serve ao logout, que precisa do id mesmo quando a rota não
+// passa por RequireAuth. O segundo valor é falso se não houver token válido.
+func UsuarioDoToken(r *http.Request) (int64, bool) {
+	tokenStr := tokenFromRequest(r)
+	if tokenStr == "" {
+		return 0, false
+	}
+	claims, err := ParseToken(tokenStr)
+	if err != nil {
+		return 0, false
+	}
+	return claims.UserID, true
 }
 
 func GenerateToken(u db.Usuario) (string, error) {
@@ -125,6 +146,7 @@ func GenerateToken(u db.Usuario) (string, error) {
 		UserID: u.ID,
 		Tipo:   u.Tipo,
 		Senha:  marcaSenha(u),
+		Versao: u.SessaoVersao,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(tokenTTL)),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),

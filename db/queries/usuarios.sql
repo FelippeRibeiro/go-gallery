@@ -39,3 +39,6 @@ INNER JOIN albuns a ON a.id_fotografo = u.id AND a.publico = TRUE AND a.ativo = 
 WHERE u.tipo = 'fotografo' AND u.ativo = TRUE
 GROUP BY u.id, u.nome, u.foto_perfil, u.bio
 ORDER BY total_albuns DESC;
+
+-- name: IncrementarSessaoVersao :exec
+UPDATE usuarios SET sessao_versao = sessao_versao + 1 WHERE id = $1;

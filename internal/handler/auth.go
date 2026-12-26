@@ -402,8 +402,13 @@ func Me(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"user": toUserDTO(user)})
 }
 
-// POST /api/auth/logout — limpa o cookie de autenticação.
+// POST /api/auth/logout — limpa o cookie e encerra no servidor as sessões do
+// usuário emitidas até agora, para um token já copiado não valer após o logout.
+// Encerra as sessões em todos os dispositivos daquela conta.
 func Logout(w http.ResponseWriter, r *http.Request) {
+	if uid, ok := middleware.UsuarioDoToken(r); ok {
+		_ = db.GetQueries().IncrementarSessaoVersao(r.Context(), uid)
+	}
 	middleware.ClearTokenCookie(w)
 	w.WriteHeader(http.StatusNoContent)
 }

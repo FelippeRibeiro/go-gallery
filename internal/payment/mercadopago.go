@@ -515,12 +515,13 @@ func SearchPayments(ctx context.Context, externalRef string) ([]Payment, error) 
 
 // VerifyWebhookSignature valida o header x-signature das notificações do
 // Mercado Pago (HMAC-SHA256 do manifesto "id:...;request-id:...;ts:...;" com a
-// chave secreta do webhook). Validação opt-in: sem MP_WEBHOOK_SECRET
-// configurado, retorna sempre true.
+// chave secreta do webhook). Sem MP_WEBHOOK_SECRET, aceita apenas em ambiente de
+// teste (sandbox); em produção recusa, para um deploy sem o segredo não liberar
+// confirmações de pagamento forjadas.
 func VerifyWebhookSignature(xSignature, xRequestID, dataID string) bool {
 	secret := os.Getenv("MP_WEBHOOK_SECRET")
 	if secret == "" {
-		return true
+		return IsTest()
 	}
 
 	var ts, v1 string

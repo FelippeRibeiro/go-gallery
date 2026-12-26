@@ -13,7 +13,7 @@ import (
 const criarCliente = `-- name: CriarCliente :one
 INSERT INTO usuarios (nome, email, senha_hash, tipo, ativo)
 VALUES ($1, $2, $3, 'cliente', TRUE)
-RETURNING id, nome, email, senha_hash, ativo, criado_em, tipo, foto_perfil, bio, premium_cortesia_ate
+RETURNING id, nome, email, senha_hash, ativo, criado_em, tipo, foto_perfil, bio, premium_cortesia_ate, sessao_versao
 `
 
 type CriarClienteParams struct {
@@ -36,6 +36,7 @@ func (q *Queries) CriarCliente(ctx context.Context, arg CriarClienteParams) (Usu
 		&i.FotoPerfil,
 		&i.Bio,
 		&i.PremiumCortesiaAte,
+		&i.SessaoVersao,
 	)
 	return i, err
 }
@@ -43,7 +44,7 @@ func (q *Queries) CriarCliente(ctx context.Context, arg CriarClienteParams) (Usu
 const criarFotografo = `-- name: CriarFotografo :one
 INSERT INTO usuarios (nome, email, senha_hash, tipo, ativo)
 VALUES ($1, $2, $3, 'fotografo', TRUE)
-RETURNING id, nome, email, senha_hash, ativo, criado_em, tipo, foto_perfil, bio, premium_cortesia_ate
+RETURNING id, nome, email, senha_hash, ativo, criado_em, tipo, foto_perfil, bio, premium_cortesia_ate, sessao_versao
 `
 
 type CriarFotografoParams struct {
@@ -66,8 +67,18 @@ func (q *Queries) CriarFotografo(ctx context.Context, arg CriarFotografoParams) 
 		&i.FotoPerfil,
 		&i.Bio,
 		&i.PremiumCortesiaAte,
+		&i.SessaoVersao,
 	)
 	return i, err
+}
+
+const incrementarSessaoVersao = `-- name: IncrementarSessaoVersao :exec
+UPDATE usuarios SET sessao_versao = sessao_versao + 1 WHERE id = $1
+`
+
+func (q *Queries) IncrementarSessaoVersao(ctx context.Context, id int64) error {
+	_, err := q.db.ExecContext(ctx, incrementarSessaoVersao, id)
+	return err
 }
 
 const listarFotografosComAlbumPublico = `-- name: ListarFotografosComAlbumPublico :many
@@ -117,7 +128,7 @@ func (q *Queries) ListarFotografosComAlbumPublico(ctx context.Context) ([]Listar
 }
 
 const obterFotografoPorEmail = `-- name: ObterFotografoPorEmail :one
-SELECT id, nome, email, senha_hash, ativo, criado_em, tipo, foto_perfil, bio, premium_cortesia_ate FROM usuarios
+SELECT id, nome, email, senha_hash, ativo, criado_em, tipo, foto_perfil, bio, premium_cortesia_ate, sessao_versao FROM usuarios
 WHERE email = $1 AND tipo = 'fotografo' AND ativo = TRUE
 LIMIT 1
 `
@@ -136,12 +147,13 @@ func (q *Queries) ObterFotografoPorEmail(ctx context.Context, email string) (Usu
 		&i.FotoPerfil,
 		&i.Bio,
 		&i.PremiumCortesiaAte,
+		&i.SessaoVersao,
 	)
 	return i, err
 }
 
 const obterFotografoPorID = `-- name: ObterFotografoPorID :one
-SELECT id, nome, email, senha_hash, ativo, criado_em, tipo, foto_perfil, bio, premium_cortesia_ate FROM usuarios
+SELECT id, nome, email, senha_hash, ativo, criado_em, tipo, foto_perfil, bio, premium_cortesia_ate, sessao_versao FROM usuarios
 WHERE id = $1 AND tipo = 'fotografo' AND ativo = TRUE
 `
 
@@ -159,12 +171,13 @@ func (q *Queries) ObterFotografoPorID(ctx context.Context, id int64) (Usuario, e
 		&i.FotoPerfil,
 		&i.Bio,
 		&i.PremiumCortesiaAte,
+		&i.SessaoVersao,
 	)
 	return i, err
 }
 
 const obterUsuarioPorEmail = `-- name: ObterUsuarioPorEmail :one
-SELECT id, nome, email, senha_hash, ativo, criado_em, tipo, foto_perfil, bio, premium_cortesia_ate FROM usuarios
+SELECT id, nome, email, senha_hash, ativo, criado_em, tipo, foto_perfil, bio, premium_cortesia_ate, sessao_versao FROM usuarios
 WHERE email = $1 AND ativo = TRUE
 LIMIT 1
 `
@@ -183,12 +196,13 @@ func (q *Queries) ObterUsuarioPorEmail(ctx context.Context, email string) (Usuar
 		&i.FotoPerfil,
 		&i.Bio,
 		&i.PremiumCortesiaAte,
+		&i.SessaoVersao,
 	)
 	return i, err
 }
 
 const obterUsuarioPorID = `-- name: ObterUsuarioPorID :one
-SELECT id, nome, email, senha_hash, ativo, criado_em, tipo, foto_perfil, bio, premium_cortesia_ate FROM usuarios
+SELECT id, nome, email, senha_hash, ativo, criado_em, tipo, foto_perfil, bio, premium_cortesia_ate, sessao_versao FROM usuarios
 WHERE id = $1 AND ativo = TRUE
 `
 
@@ -206,6 +220,7 @@ func (q *Queries) ObterUsuarioPorID(ctx context.Context, id int64) (Usuario, err
 		&i.FotoPerfil,
 		&i.Bio,
 		&i.PremiumCortesiaAte,
+		&i.SessaoVersao,
 	)
 	return i, err
 }

@@ -209,6 +209,7 @@ type Usuario struct {
 	FotoPerfil         sql.NullString
 	Bio                sql.NullString
 	PremiumCortesiaAte sql.NullTime
+	SessaoVersao       int64
 }
 
 type VendasFinanceiro struct {
