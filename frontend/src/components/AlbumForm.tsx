@@ -10,8 +10,11 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Separator } from '@/components/ui/separator'
 import { apiError } from '@/lib/format'
 
+// No formulário os dias são texto, para o campo poder ficar vazio.
+type CamposAlbum = Omit<DadosAlbum, 'vida_util_dias'> & { vida_util_dias?: string }
+
 interface Props {
-  inicial?: DadosAlbum
+  inicial?: CamposAlbum
   textoEnviar: string
   onSubmit: (dados: DadosAlbum) => Promise<void>
   onCancel: () => void
@@ -19,8 +22,8 @@ interface Props {
   children?: React.ReactNode
 }
 
-const vazio: DadosAlbum = {
-  titulo: '', descricao: '', data_evento: '', lote: false, busca_facial: true, privado_rosto: false, valor_album: '', valor_unitario_fotografia: '',
+const vazio: CamposAlbum = {
+  titulo: '', descricao: '', data_evento: '', lote: false, busca_facial: true, privado_rosto: false, valor_album: '', valor_unitario_fotografia: '', vida_util_dias: '',
 }
 
 /** Formulário de criação e edição de álbum. */
@@ -29,7 +32,7 @@ export default function AlbumForm({ inicial = vazio, textoEnviar, onSubmit, onCa
   const [erro, setErro] = useState('')
   const [loading, setLoading] = useState(false)
 
-  const set = <K extends keyof DadosAlbum>(key: K, value: DadosAlbum[K]) =>
+  const set = <K extends keyof CamposAlbum>(key: K, value: CamposAlbum[K]) =>
     setForm((f) => ({ ...f, [key]: value }))
 
   const campoPreco = form.lote ? 'valor_album' : 'valor_unitario_fotografia'
@@ -44,7 +47,12 @@ export default function AlbumForm({ inicial = vazio, textoEnviar, onSubmit, onCa
     )) return
     setLoading(true)
     try {
-      await onSubmit(form)
+      // Vazio ou sem mudança não é enviado: reenviar os dias restantes adiaria a expiração.
+      const { vida_util_dias: dias, ...dados } = form
+      await onSubmit({
+        ...dados,
+        vida_util_dias: dias && dias !== inicial.vida_util_dias ? Number(dias) : undefined,
+      })
     } catch (err) {
       setErro(apiError(err, 'Não foi possível salvar o álbum. Tente de novo em instantes.'))
     } finally {
@@ -89,6 +97,23 @@ export default function AlbumForm({ inicial = vazio, textoEnviar, onSubmit, onCa
               value={form.data_evento}
               onChange={(e) => set('data_evento', e.target.value)}
             />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="vida-util">Vida útil (dias) (opcional)</Label>
+            <Input
+              id="vida-util"
+              type="number"
+              inputMode="numeric"
+              min={0}
+              max={3650}
+              step={1}
+              aria-describedby="vida-util-dica"
+              value={form.vida_util_dias ?? ''}
+              onChange={(e) => set('vida_util_dias', e.target.value)}
+            />
+            <p id="vida-util-dica" className="text-xs text-muted-foreground">
+              Ao expirar, o álbum é apagado, e quem comprou tem 15 dias de carência. Use 0 para não expirar.
+            </p>
           </div>
         </CardContent>
 

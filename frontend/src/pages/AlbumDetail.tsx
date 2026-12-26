@@ -37,6 +37,7 @@ import { formatEventDate } from '@/lib/dates'
 import { apiError, formatBRL } from '@/lib/format'
 import { getAlbum, getPublicAlbum, updateVisibility, deletePhoto, uploadCover, reorderPhotos } from '@/api/albums'
 import { createOrder } from '@/api/orders'
+import { me } from '@/api/auth'
 import type { Album, Foto, FotoPublica } from '@/types'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -44,6 +45,10 @@ import { Separator } from '@/components/ui/separator'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Label } from '@/components/ui/label'
+import { Input } from '@/components/ui/input'
+import {
+  Dialog, DialogContent, DialogHeader, DialogFooter, DialogTitle, DialogDescription,
+} from '@/components/ui/dialog'
 
 function AlbumDetailSkeleton() {
   return (
@@ -69,16 +74,21 @@ function AlbumDetailSkeleton() {
 
 function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, vendaDisponivel, authenticated, tokenRosto }: { album: Album; vendaDisponivel: boolean; fotos: FotoPublica[]; compradas: number[]; comprado: boolean; authenticated: boolean; tokenRosto?: string | null }) {
   const navigate = useNavigate()
+  const { loginWith } = useAuth()
   // ?selecionar=1,2 chega da busca por rosto com as fotos já marcadas.
   const [searchParams] = useSearchParams()
   const [selected, setSelected] = useState<Set<number>>(() => {
-    if (!authenticated || !vendaDisponivel || album.Lote) return new Set()
+    if (!vendaDisponivel || album.Lote) return new Set()
     const pedidas = new Set((searchParams.get('selecionar') ?? '').split(',').map(Number))
     return new Set(allFotos.filter((f) => pedidas.has(f.id) && !compradas.includes(f.id)).map((f) => f.id))
   })
   const [selectMode, setSelectMode] = useState(selected.size > 0)
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null)
   const [ordering, setOrdering] = useState(false)
+  // Compra sem conta: coleta o e-mail antes de criar o pedido.
+  const [guestOpen, setGuestOpen] = useState(false)
+  const [guestEmail, setGuestEmail] = useState('')
+  const [guestErr, setGuestErr] = useState('')
 
   // Fotos já compradas continuam visíveis na lista, mas não podem ser
   // selecionadas novamente para uma nova compra.
@@ -119,15 +129,16 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, vendaDis
     ? Number(album.ValorAlbum)
     : selected.size * unitPrice
 
-  const handleFinalize = async () => {
-    if (!authenticated) {
-      navigate(`/login?redirect=${encodeURIComponent(`/albums/${album.ID}`)}`)
-      return
-    }
+  const finalizar = async (email?: string) => {
     setOrdering(true)
     try {
       const fotoIds = album.Lote ? [] : Array.from(selected)
-      const result = await createOrder(album.ID, fotoIds, tokenRosto ?? undefined)
+      const result = await createOrder(album.ID, fotoIds, tokenRosto ?? undefined, email)
+      // Visitante: o backend abriu a sessão da conta-sombra; sincroniza o contexto
+      // antes de navegar para o pedido (senão a rota protegida manda ao login).
+      if (email) {
+        try { loginWith(await me()) } catch { /* segue; a tela do pedido revalida */ }
+      }
       toast.success(result.status === 'pago'
         ? 'Tudo certo! Suas fotos já estão liberadas.'
         : 'Pedido criado! Escolha a forma de pagamento.')
@@ -138,6 +149,26 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, vendaDis
     } finally {
       setOrdering(false)
     }
+  }
+
+  // Visitante: coleta o e-mail e compra sem conta. Logado: segue direto.
+  const handleFinalize = () => {
+    if (!authenticated) {
+      setGuestErr('')
+      setGuestOpen(true)
+      return
+    }
+    finalizar()
+  }
+
+  const confirmarGuest = async () => {
+    const email = guestEmail.trim()
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+      setGuestErr('Informe um e-mail válido')
+      return
+    }
+    setGuestOpen(false)
+    await finalizar(email)
   }
 
   return (
@@ -180,19 +211,26 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, vendaDis
 
       <Separator />
 
+      {album.ExpiraEm?.Valid && (
+        <p className="rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm flex items-center gap-2">
+          <Calendar className="h-4 w-4 shrink-0" />
+          Baixe suas fotos até {new Date(album.ExpiraEm.Time).toLocaleDateString('pt-BR')} — depois o álbum expira.
+        </p>
+      )}
+
       {!vendaDisponivel && !comprado && fotos.length > 0 && (
         <p className="rounded-lg border border-warning/40 bg-warning/10 p-4 text-sm">
           As vendas deste álbum estão pausadas. Você pode ver as fotos e voltar mais tarde para comprar.
         </p>
       )}
 
-      {/* Visitante deslogado: apenas visualização */}
+      {/* Visitante deslogado: pode comprar sem conta informando o e-mail */}
       {!authenticated && vendaDisponivel && fotos.length > 0 && (
         <p className="text-sm text-muted-foreground">
-          <Link to={`/login?redirect=${encodeURIComponent(`/albums/${album.ID}`)}`} className="text-primary hover:underline font-medium">
-            Entre na sua conta
-          </Link>{' '}
-          para selecionar e comprar fotos.
+          Selecione as fotos e compre informando só o seu e-mail — não precisa de conta.{' '}
+          <Link to="/consulta" className="text-primary hover:underline font-medium">
+            Já comprou? Acesse seu pedido
+          </Link>.
         </p>
       )}
 
@@ -213,7 +251,7 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, vendaDis
       )}
 
       {/* Compra de álbum completo (lote) — somente autenticado */}
-      {authenticated && vendaDisponivel && fotos.length > 0 && album.Lote && !comprado && (
+      {vendaDisponivel && fotos.length > 0 && album.Lote && !comprado && (
         <div className="flex items-center justify-between rounded-lg border border-border p-4">
           <div>
             <p className="text-sm font-medium">Álbum completo</p>
@@ -229,8 +267,8 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, vendaDis
         </div>
       )}
 
-      {/* Select mode toggle (compra por foto) — somente autenticado */}
-      {authenticated && vendaDisponivel && fotos.length > 0 && !album.Lote && (
+      {/* Select mode toggle (compra por foto) */}
+      {vendaDisponivel && fotos.length > 0 && !album.Lote && (
         <div className="flex items-center justify-between">
           <p className="text-sm text-muted-foreground">
             {selectMode ? 'Clique nas fotos para selecionar' : 'Ative a seleção para escolher fotos'}
@@ -326,6 +364,44 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, vendaDis
           </div>
         </div>
       )}
+
+      {/* Compra sem conta: coleta do e-mail */}
+      <Dialog open={guestOpen} onOpenChange={setGuestOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Comprar sem conta</DialogTitle>
+            <DialogDescription>
+              Informe seu e-mail para concluir a compra. Enviaremos um link e um código
+              para você acessar suas fotos depois, sem precisar criar conta.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2">
+            <Label htmlFor="guest-email">Seu e-mail</Label>
+            <Input
+              id="guest-email"
+              type="email"
+              value={guestEmail}
+              onChange={(e) => setGuestEmail(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') confirmarGuest() }}
+              placeholder="voce@exemplo.com"
+              autoFocus
+            />
+            {guestErr && <p role="alert" className="text-sm text-destructive">{guestErr}</p>}
+          </div>
+          <DialogFooter className="gap-2 sm:gap-0">
+            <Button
+              variant="outline"
+              onClick={() => navigate(`/login?redirect=${encodeURIComponent(`/albums/${album.ID}`)}`)}
+            >
+              Tenho conta
+            </Button>
+            <Button onClick={confirmarGuest} disabled={ordering}>
+              {ordering && <Loader2 className="h-4 w-4 animate-spin mr-2" />}
+              Continuar
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

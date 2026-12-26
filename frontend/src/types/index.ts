@@ -23,6 +23,7 @@ export interface Album {
   CapaUrl: { String: string; Valid: boolean }
   ValorAlbum: string
   ValorUnitarioFotografia: string
+  ExpiraEm?: { Time: string; Valid: boolean }
 }
 
 export interface FotoPublica {

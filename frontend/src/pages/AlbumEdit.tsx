@@ -78,6 +78,9 @@ export default function AlbumEdit() {
                 privado_rosto: album.PrivadoRosto,
                 valor_album: album.ValorAlbum.replace('.', ','),
                 valor_unitario_fotografia: album.ValorUnitarioFotografia.replace('.', ','),
+                vida_util_dias: album.ExpiraEm?.Valid
+                  ? String(Math.max(1, Math.ceil((new Date(album.ExpiraEm.Time).getTime() - Date.now()) / 86400000)))
+                  : '',
               }}
               textoEnviar="Salvar"
               onCancel={() => navigate(`/albums/${albumId}`)}

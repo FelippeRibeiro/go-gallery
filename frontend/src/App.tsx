@@ -29,6 +29,8 @@ const FindMe = lazy(() => import('@/pages/FindMe'))
 const Plan = lazy(() => import('@/pages/Plan'))
 const Admin = lazy(() => import('@/pages/Admin'))
 const Legal = lazy(() => import('@/pages/Legal'))
+const Consulta = lazy(() => import('@/pages/Consulta'))
+const Acesso = lazy(() => import('@/pages/Acesso'))
 
 // Após um deploy, uma aba aberta pode pedir um arquivo de página que não existe
 // mais. Recarregar busca a versão nova; o intervalo evita um laço de recargas.
@@ -78,6 +80,9 @@ export default function App() {
             <Route path="/accept-invite" element={<AcceptInvite />} />
             <Route path="/forgot-password" element={<ForgotPassword />} />
             <Route path="/reset-password" element={<ResetPassword />} />
+            {/* Reacesso de quem comprou sem conta */}
+            <Route path="/consulta" element={<Consulta />} />
+            <Route path="/acesso/:token" element={<Acesso />} />
             <Route path="/gallery" element={<PublicGallery />} />
             <Route path="/p/:id" element={<PublicPhotographer />} />
             <Route path="/discover" element={<Discover />} />

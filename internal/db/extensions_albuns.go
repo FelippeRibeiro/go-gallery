@@ -52,7 +52,7 @@ func emTransacao(ctx context.Context, fn func(tx *sql.Tx) error) error {
 const colunasUsuario = `id, nome, email, senha_hash, ativo, criado_em, tipo, foto_perfil, bio`
 
 const colunasAlbum = `id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote,
-	valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto`
+	valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em`
 
 type leitor interface{ Scan(dest ...any) error }
 
@@ -63,7 +63,7 @@ func lerUsuario(l leitor) (u Usuario, err error) {
 
 func lerAlbum(l leitor) (a Albun, err error) {
 	err = l.Scan(&a.ID, &a.Titulo, &a.Descricao, &a.DataEvento, &a.CriadoEm, &a.Ativo, &a.IDFotografo, &a.Lote,
-		&a.ValorAlbum, &a.ValorUnitarioFotografia, &a.Publico, &a.CapaUrl, &a.BuscaFacial, &a.PrivadoRosto)
+		&a.ValorAlbum, &a.ValorUnitarioFotografia, &a.Publico, &a.CapaUrl, &a.BuscaFacial, &a.PrivadoRosto, &a.ExpiraEm, &a.AvisoExpiraEm)
 	return a, err
 }
 
@@ -225,6 +225,8 @@ type EdicaoAlbum struct {
 	ValorUnitarioFotografia *string
 	BuscaFacial             *bool
 	PrivadoRosto            *bool
+	// ExpiraEm: nil não altera; {Valid:false} remove a expiração; {Valid:true} define.
+	ExpiraEm *sql.NullTime
 }
 
 // EditarAlbum altera um álbum ativo e mantém o preço das fotos igual ao preço
@@ -273,9 +275,15 @@ func (q *Queries) EditarAlbum(ctx context.Context, id int64, e EdicaoAlbum) (alb
 		if atual.PrivadoRosto {
 			atual.BuscaFacial = true
 		}
+		if e.ExpiraEm != nil {
+			atual.ExpiraEm = *e.ExpiraEm
+			// Mudou a vida útil: zera o aviso para a nova data valer.
+			atual.AvisoExpiraEm = sql.NullTime{}
+		}
 		album, err = lerAlbum(tx.QueryRowContext(ctx, `UPDATE albuns SET titulo = $2, descricao = $3, data_evento = $4,
-			lote = $5, valor_album = $6, valor_unitario_fotografia = $7, busca_facial = $8, privado_rosto = $9 WHERE id = $1 RETURNING `+colunasAlbum,
-			id, atual.Titulo, atual.Descricao, atual.DataEvento, atual.Lote, atual.ValorAlbum, atual.ValorUnitarioFotografia, atual.BuscaFacial, atual.PrivadoRosto))
+			lote = $5, valor_album = $6, valor_unitario_fotografia = $7, busca_facial = $8, privado_rosto = $9,
+			expira_em = $10, aviso_expira_em = $11 WHERE id = $1 RETURNING `+colunasAlbum,
+			id, atual.Titulo, atual.Descricao, atual.DataEvento, atual.Lote, atual.ValorAlbum, atual.ValorUnitarioFotografia, atual.BuscaFacial, atual.PrivadoRosto, atual.ExpiraEm, atual.AvisoExpiraEm))
 		if err != nil {
 			return err
 		}

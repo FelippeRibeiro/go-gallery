@@ -108,6 +108,22 @@ func (q *Queries) ContarVendas(ctx context.Context, arg ContarVendasParams) (int
 	return count, err
 }
 
+const definirAcessoPedido = `-- name: DefinirAcessoPedido :exec
+UPDATE pedidos SET acesso_token = $2, codigo = $3 WHERE id = $1
+`
+
+type DefinirAcessoPedidoParams struct {
+	ID          int64
+	AcessoToken sql.NullString
+	Codigo      sql.NullString
+}
+
+// Grava o token do link mágico e o código curto de consulta no pedido.
+func (q *Queries) DefinirAcessoPedido(ctx context.Context, arg DefinirAcessoPedidoParams) error {
+	_, err := q.db.ExecContext(ctx, definirAcessoPedido, arg.ID, arg.AcessoToken, arg.Codigo)
+	return err
+}
+
 const encerrarTentativaPixTerminada = `-- name: EncerrarTentativaPixTerminada :exec
 UPDATE pedidos p SET pix_expira_em = NULL
 WHERE p.id = $1 AND EXISTS (
@@ -369,7 +385,7 @@ func (q *Queries) ListarVendas(ctx context.Context, arg ListarVendasParams) ([]L
 }
 
 const obterAlbumParaPedido = `-- name: ObterAlbumParaPedido :one
-SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto FROM albuns WHERE id = $1 AND ativo = TRUE FOR SHARE
+SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em FROM albuns WHERE id = $1 AND ativo = TRUE FOR SHARE
 `
 
 // FOR SHARE: o preço e a forma de venda não mudam enquanto o pedido é criado.
@@ -391,12 +407,14 @@ func (q *Queries) ObterAlbumParaPedido(ctx context.Context, id int64) (Albun, er
 		&i.CapaUrl,
 		&i.BuscaFacial,
 		&i.PrivadoRosto,
+		&i.ExpiraEm,
+		&i.AvisoExpiraEm,
 	)
 	return i, err
 }
 
 const obterPedidoParaAtualizar = `-- name: ObterPedidoParaAtualizar :one
-SELECT id, id_cliente, id_album, status, valor_total, criado_em, mp_preference_id, mp_payment_id, referencia, pago_em, pix_tentativa, pix_expira_em, mp_preference_expira_em, recebedor_definido, id_conta_mp, taxa_plataforma FROM pedidos WHERE id = $1 FOR UPDATE
+SELECT id, id_cliente, id_album, status, valor_total, criado_em, mp_preference_id, mp_payment_id, referencia, pago_em, pix_tentativa, pix_expira_em, mp_preference_expira_em, recebedor_definido, id_conta_mp, taxa_plataforma, acesso_token, codigo FROM pedidos WHERE id = $1 FOR UPDATE
 `
 
 // Trava a linha do pedido: toda mudança de status acontece sob esta trava.
@@ -420,12 +438,54 @@ func (q *Queries) ObterPedidoParaAtualizar(ctx context.Context, id int64) (Pedid
 		&i.RecebedorDefinido,
 		&i.IDContaMp,
 		&i.TaxaPlataforma,
+		&i.AcessoToken,
+		&i.Codigo,
+	)
+	return i, err
+}
+
+const obterPedidoPorEmailCodigo = `-- name: ObterPedidoPorEmailCodigo :one
+SELECT p.id, p.id_cliente, p.id_album, p.status, p.valor_total, p.criado_em, p.mp_preference_id, p.mp_payment_id, p.referencia, p.pago_em, p.pix_tentativa, p.pix_expira_em, p.mp_preference_expira_em, p.recebedor_definido, p.id_conta_mp, p.taxa_plataforma, p.acesso_token, p.codigo FROM pedidos p
+INNER JOIN usuarios u ON u.id = p.id_cliente
+WHERE p.codigo = $2 AND LOWER(BTRIM(u.email)) = LOWER(BTRIM($1::text))
+ORDER BY p.id DESC
+LIMIT 1
+`
+
+type ObterPedidoPorEmailCodigoParams struct {
+	Column1 string
+	Codigo  sql.NullString
+}
+
+// Consulta sem login: casa o código do pedido com o e-mail da conta-sombra.
+func (q *Queries) ObterPedidoPorEmailCodigo(ctx context.Context, arg ObterPedidoPorEmailCodigoParams) (Pedido, error) {
+	row := q.db.QueryRowContext(ctx, obterPedidoPorEmailCodigo, arg.Column1, arg.Codigo)
+	var i Pedido
+	err := row.Scan(
+		&i.ID,
+		&i.IDCliente,
+		&i.IDAlbum,
+		&i.Status,
+		&i.ValorTotal,
+		&i.CriadoEm,
+		&i.MpPreferenceID,
+		&i.MpPaymentID,
+		&i.Referencia,
+		&i.PagoEm,
+		&i.PixTentativa,
+		&i.PixExpiraEm,
+		&i.MpPreferenceExpiraEm,
+		&i.RecebedorDefinido,
+		&i.IDContaMp,
+		&i.TaxaPlataforma,
+		&i.AcessoToken,
+		&i.Codigo,
 	)
 	return i, err
 }
 
 const obterPedidoPorID = `-- name: ObterPedidoPorID :one
-SELECT id, id_cliente, id_album, status, valor_total, criado_em, mp_preference_id, mp_payment_id, referencia, pago_em, pix_tentativa, pix_expira_em, mp_preference_expira_em, recebedor_definido, id_conta_mp, taxa_plataforma FROM pedidos WHERE id = $1
+SELECT id, id_cliente, id_album, status, valor_total, criado_em, mp_preference_id, mp_payment_id, referencia, pago_em, pix_tentativa, pix_expira_em, mp_preference_expira_em, recebedor_definido, id_conta_mp, taxa_plataforma, acesso_token, codigo FROM pedidos WHERE id = $1
 `
 
 func (q *Queries) ObterPedidoPorID(ctx context.Context, id int64) (Pedido, error) {
@@ -448,12 +508,14 @@ func (q *Queries) ObterPedidoPorID(ctx context.Context, id int64) (Pedido, error
 		&i.RecebedorDefinido,
 		&i.IDContaMp,
 		&i.TaxaPlataforma,
+		&i.AcessoToken,
+		&i.Codigo,
 	)
 	return i, err
 }
 
 const obterPedidoPorReferencia = `-- name: ObterPedidoPorReferencia :one
-SELECT id, id_cliente, id_album, status, valor_total, criado_em, mp_preference_id, mp_payment_id, referencia, pago_em, pix_tentativa, pix_expira_em, mp_preference_expira_em, recebedor_definido, id_conta_mp, taxa_plataforma FROM pedidos WHERE referencia = $1
+SELECT id, id_cliente, id_album, status, valor_total, criado_em, mp_preference_id, mp_payment_id, referencia, pago_em, pix_tentativa, pix_expira_em, mp_preference_expira_em, recebedor_definido, id_conta_mp, taxa_plataforma, acesso_token, codigo FROM pedidos WHERE referencia = $1
 `
 
 func (q *Queries) ObterPedidoPorReferencia(ctx context.Context, referencia sql.NullString) (Pedido, error) {
@@ -476,6 +538,38 @@ func (q *Queries) ObterPedidoPorReferencia(ctx context.Context, referencia sql.N
 		&i.RecebedorDefinido,
 		&i.IDContaMp,
 		&i.TaxaPlataforma,
+		&i.AcessoToken,
+		&i.Codigo,
+	)
+	return i, err
+}
+
+const obterPedidoPorToken = `-- name: ObterPedidoPorToken :one
+SELECT id, id_cliente, id_album, status, valor_total, criado_em, mp_preference_id, mp_payment_id, referencia, pago_em, pix_tentativa, pix_expira_em, mp_preference_expira_em, recebedor_definido, id_conta_mp, taxa_plataforma, acesso_token, codigo FROM pedidos WHERE acesso_token = $1
+`
+
+func (q *Queries) ObterPedidoPorToken(ctx context.Context, acessoToken sql.NullString) (Pedido, error) {
+	row := q.db.QueryRowContext(ctx, obterPedidoPorToken, acessoToken)
+	var i Pedido
+	err := row.Scan(
+		&i.ID,
+		&i.IDCliente,
+		&i.IDAlbum,
+		&i.Status,
+		&i.ValorTotal,
+		&i.CriadoEm,
+		&i.MpPreferenceID,
+		&i.MpPaymentID,
+		&i.Referencia,
+		&i.PagoEm,
+		&i.PixTentativa,
+		&i.PixExpiraEm,
+		&i.MpPreferenceExpiraEm,
+		&i.RecebedorDefinido,
+		&i.IDContaMp,
+		&i.TaxaPlataforma,
+		&i.AcessoToken,
+		&i.Codigo,
 	)
 	return i, err
 }
@@ -541,7 +635,7 @@ func (q *Queries) PedidoTemFotoRemovida(ctx context.Context, idPedido int64) (bo
 }
 
 const pedidosConcorrentes = `-- name: PedidosConcorrentes :many
-SELECT o.id, o.id_cliente, o.id_album, o.status, o.valor_total, o.criado_em, o.mp_preference_id, o.mp_payment_id, o.referencia, o.pago_em, o.pix_tentativa, o.pix_expira_em, o.mp_preference_expira_em, o.recebedor_definido, o.id_conta_mp, o.taxa_plataforma
+SELECT o.id, o.id_cliente, o.id_album, o.status, o.valor_total, o.criado_em, o.mp_preference_id, o.mp_payment_id, o.referencia, o.pago_em, o.pix_tentativa, o.pix_expira_em, o.mp_preference_expira_em, o.recebedor_definido, o.id_conta_mp, o.taxa_plataforma, o.acesso_token, o.codigo
 FROM pedidos p
 INNER JOIN albuns a ON a.id = p.id_album
 INNER JOIN pedidos o ON o.id_cliente = p.id_cliente AND o.id_album = p.id_album AND o.id <> p.id
@@ -590,6 +684,8 @@ func (q *Queries) PedidosConcorrentes(ctx context.Context, id int64) ([]Pedido, 
 			&i.RecebedorDefinido,
 			&i.IDContaMp,
 			&i.TaxaPlataforma,
+			&i.AcessoToken,
+			&i.Codigo,
 		); err != nil {
 			return nil, err
 		}
@@ -925,7 +1021,7 @@ func (q *Queries) clienteComprouAlbum(ctx context.Context, arg clienteComprouAlb
 const criarPedido = `-- name: criarPedido :one
 INSERT INTO pedidos (id_cliente, id_album, status, valor_total, referencia)
 VALUES ($1, $2, 'pendente', $3, $4)
-RETURNING id, id_cliente, id_album, status, valor_total, criado_em, mp_preference_id, mp_payment_id, referencia, pago_em, pix_tentativa, pix_expira_em, mp_preference_expira_em, recebedor_definido, id_conta_mp, taxa_plataforma
+RETURNING id, id_cliente, id_album, status, valor_total, criado_em, mp_preference_id, mp_payment_id, referencia, pago_em, pix_tentativa, pix_expira_em, mp_preference_expira_em, recebedor_definido, id_conta_mp, taxa_plataforma, acesso_token, codigo
 `
 
 type criarPedidoParams struct {
@@ -960,6 +1056,8 @@ func (q *Queries) criarPedido(ctx context.Context, arg criarPedidoParams) (Pedid
 		&i.RecebedorDefinido,
 		&i.IDContaMp,
 		&i.TaxaPlataforma,
+		&i.AcessoToken,
+		&i.Codigo,
 	)
 	return i, err
 }
@@ -1062,7 +1160,7 @@ func (q *Queries) listarFotoIDsCompradas(ctx context.Context, arg listarFotoIDsC
 }
 
 const obterPedidoEquivalente = `-- name: obterPedidoEquivalente :one
-SELECT p.id, p.id_cliente, p.id_album, p.status, p.valor_total, p.criado_em, p.mp_preference_id, p.mp_payment_id, p.referencia, p.pago_em, p.pix_tentativa, p.pix_expira_em, p.mp_preference_expira_em, p.recebedor_definido, p.id_conta_mp, p.taxa_plataforma FROM pedidos p
+SELECT p.id, p.id_cliente, p.id_album, p.status, p.valor_total, p.criado_em, p.mp_preference_id, p.mp_payment_id, p.referencia, p.pago_em, p.pix_tentativa, p.pix_expira_em, p.mp_preference_expira_em, p.recebedor_definido, p.id_conta_mp, p.taxa_plataforma, p.acesso_token, p.codigo FROM pedidos p
 WHERE p.id_cliente = $1
   AND p.id_album = $2
   AND p.status IN ('pendente', 'falhou')
@@ -1111,6 +1209,8 @@ func (q *Queries) obterPedidoEquivalente(ctx context.Context, arg obterPedidoEqu
 		&i.RecebedorDefinido,
 		&i.IDContaMp,
 		&i.TaxaPlataforma,
+		&i.AcessoToken,
+		&i.Codigo,
 	)
 	return i, err
 }

@@ -24,13 +24,18 @@ func ServeAlbumWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "não autenticado", http.StatusUnauthorized)
 		return
 	}
-	usuario, err := middleware.ValidarSessao(r.Context(), c.Value)
+	usuario, escopo, err := middleware.ValidarSessao(r.Context(), c.Value)
 	if errors.Is(err, middleware.ErrSessaoInvalida) {
 		http.Error(w, "sessão inválida ou expirada", http.StatusUnauthorized)
 		return
 	}
 	if err != nil {
 		http.Error(w, "serviço indisponível", http.StatusServiceUnavailable)
+		return
+	}
+	// Sessão limitada a um pedido (compra sem conta) não entra em sala de álbum.
+	if escopo != 0 {
+		http.Error(w, "acesso negado", http.StatusForbidden)
 		return
 	}
 

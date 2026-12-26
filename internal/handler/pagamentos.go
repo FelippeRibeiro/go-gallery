@@ -254,6 +254,10 @@ func avisarPagamento(ctx context.Context, pedido *db.Pedido) {
 		return
 	}
 	downloadURL := fmt.Sprintf("%s/orders/%d", appBaseURL(), pedido.ID)
+	// Compra sem conta: o link mágico abre a sessão, pois não há senha para logar.
+	if pedido.AcessoToken.Valid && !usuario.SenhaHash.Valid {
+		downloadURL = email.LinkAcessoPedido(pedido.AcessoToken.String)
+	}
 	go func() {
 		if err := email.EnviarConfirmacaoPedido(usuario.Email, album.Titulo, downloadURL); err != nil {
 			fmt.Printf("[WARN] falha ao enviar email de pagamento: %v\n", err)

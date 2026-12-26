@@ -19,8 +19,9 @@ import (
 type contextKey string
 
 const (
-	UserIDKey   contextKey = "userID"
-	UserTipoKey contextKey = "userTipo"
+	UserIDKey      contextKey = "userID"
+	UserTipoKey    contextKey = "userTipo"
+	PedidoScopeKey contextKey = "pedidoScope"
 )
 
 // TokenCookieName é o nome do cookie httpOnly que guarda o JWT.
@@ -77,7 +78,8 @@ func tokenFromRequest(r *http.Request) string {
 type Claims struct {
 	UserID int64  `json:"user_id"`
 	Tipo   string `json:"tipo"`
-	Senha  string `json:"sv"` // marca da senha vigente no login (ver marcaSenha)
+	Senha  string `json:"sv"`            // marca da senha vigente no login (ver marcaSenha)
+	Pedido int64  `json:"ped,omitempty"` // >0: sessão limitada a este pedido (compra sem conta)
 	jwt.RegisteredClaims
 }
 
@@ -102,29 +104,38 @@ var ErrSessaoInvalida = errors.New("sessão inválida")
 
 // ValidarSessao confere o token e a conta no banco. Um erro diferente de
 // ErrSessaoInvalida é falha do servidor e não deve encerrar a sessão.
-func ValidarSessao(ctx context.Context, tokenStr string) (db.Usuario, error) {
+func ValidarSessao(ctx context.Context, tokenStr string) (db.Usuario, int64, error) {
 	claims, err := ParseToken(tokenStr)
 	if err != nil {
-		return db.Usuario{}, ErrSessaoInvalida
+		return db.Usuario{}, 0, ErrSessaoInvalida
 	}
 	u, err := db.GetQueries().ObterUsuarioPorID(ctx, claims.UserID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return db.Usuario{}, ErrSessaoInvalida
+		return db.Usuario{}, 0, ErrSessaoInvalida
 	}
 	if err != nil {
-		return db.Usuario{}, err
+		return db.Usuario{}, 0, err
 	}
 	if !hmac.Equal([]byte(claims.Senha), []byte(marcaSenha(u))) {
-		return db.Usuario{}, ErrSessaoInvalida
+		return db.Usuario{}, 0, ErrSessaoInvalida
 	}
-	return u, nil
+	return u, claims.Pedido, nil
 }
 
-func GenerateToken(u db.Usuario) (string, error) {
+func GenerateToken(u db.Usuario) (string, error) { return gerarToken(u, 0) }
+
+// GenerateTokenPedido emite uma sessão limitada a um único pedido (compra sem
+// conta, link mágico, consulta): não dá acesso aos outros pedidos da conta.
+func GenerateTokenPedido(u db.Usuario, pedidoID int64) (string, error) {
+	return gerarToken(u, pedidoID)
+}
+
+func gerarToken(u db.Usuario, pedidoID int64) (string, error) {
 	claims := Claims{
 		UserID: u.ID,
 		Tipo:   u.Tipo,
 		Senha:  marcaSenha(u),
+		Pedido: pedidoID,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(tokenTTL)),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
@@ -199,15 +210,25 @@ func UserID(ctx context.Context) (int64, bool) {
 	return id, ok
 }
 
+// PedidoScope devolve o pedido ao qual a sessão está limitada (compra sem conta,
+// link mágico ou consulta). ok é falso numa sessão plena (conta com senha).
+func PedidoScope(ctx context.Context) (int64, bool) {
+	id, ok := ctx.Value(PedidoScopeKey).(int64)
+	return id, ok && id != 0
+}
+
 // OptionalAuth coloca o usuário no contexto quando há uma sessão válida, mas
 // deixa a requisição seguir mesmo sem sessão (acesso de visitante). Uma sessão
 // inválida é tratada como ausência de sessão, não como erro.
 func OptionalAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if tokenStr := tokenFromRequest(r); tokenStr != "" {
-			if u, err := ValidarSessao(r.Context(), tokenStr); err == nil {
+			if u, scope, err := ValidarSessao(r.Context(), tokenStr); err == nil {
 				ctx := context.WithValue(r.Context(), UserIDKey, u.ID)
 				ctx = context.WithValue(ctx, UserTipoKey, u.Tipo)
+				if scope != 0 {
+					ctx = context.WithValue(ctx, PedidoScopeKey, scope)
+				}
 				r = r.WithContext(ctx)
 			}
 		}
@@ -215,6 +236,9 @@ func OptionalAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// RequireAuth exige uma sessão PLENA (conta com senha). Sessões limitadas a um
+// pedido (compra sem conta, link mágico, consulta) são recusadas: elas só valem
+// nas rotas de pedido, via AuthPedido.
 func RequireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tokenStr := tokenFromRequest(r)
@@ -222,7 +246,37 @@ func RequireAuth(next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, `{"error":"não autorizado"}`, http.StatusUnauthorized)
 			return
 		}
-		u, err := ValidarSessao(r.Context(), tokenStr)
+		u, scope, err := ValidarSessao(r.Context(), tokenStr)
+		if errors.Is(err, ErrSessaoInvalida) {
+			http.Error(w, `{"error":"sessão inválida ou expirada"}`, http.StatusUnauthorized)
+			return
+		}
+		if err != nil {
+			http.Error(w, `{"error":"serviço indisponível"}`, http.StatusServiceUnavailable)
+			return
+		}
+		if scope != 0 {
+			http.Error(w, `{"error":"faça login para acessar esta área"}`, http.StatusForbidden)
+			return
+		}
+
+		ctx := context.WithValue(r.Context(), UserIDKey, u.ID)
+		ctx = context.WithValue(ctx, UserTipoKey, u.Tipo)
+		next(w, r.WithContext(ctx))
+	}
+}
+
+// AuthPedido aceita sessão plena OU sessão limitada a um pedido. Usada só nas
+// rotas de pedido e em /api/me; a limitação é imposta em pedidoDoUsuario e
+// ListMyOrders (que respeitam PedidoScope).
+func AuthPedido(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		tokenStr := tokenFromRequest(r)
+		if tokenStr == "" {
+			http.Error(w, `{"error":"não autorizado"}`, http.StatusUnauthorized)
+			return
+		}
+		u, scope, err := ValidarSessao(r.Context(), tokenStr)
 		if errors.Is(err, ErrSessaoInvalida) {
 			http.Error(w, `{"error":"sessão inválida ou expirada"}`, http.StatusUnauthorized)
 			return
@@ -234,6 +288,9 @@ func RequireAuth(next http.HandlerFunc) http.HandlerFunc {
 
 		ctx := context.WithValue(r.Context(), UserIDKey, u.ID)
 		ctx = context.WithValue(ctx, UserTipoKey, u.Tipo)
+		if scope != 0 {
+			ctx = context.WithValue(ctx, PedidoScopeKey, scope)
+		}
 		next(w, r.WithContext(ctx))
 	}
 }

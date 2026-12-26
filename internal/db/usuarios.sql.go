@@ -210,6 +210,38 @@ func (q *Queries) ObterUsuarioPorID(ctx context.Context, id int64) (Usuario, err
 	return i, err
 }
 
+const promoverContaSombra = `-- name: PromoverContaSombra :one
+UPDATE usuarios SET nome = $2, senha_hash = $3
+WHERE id = $1 AND senha_hash IS NULL
+RETURNING id, nome, email, senha_hash, ativo, criado_em, tipo, foto_perfil, bio, premium_cortesia_ate
+`
+
+type PromoverContaSombraParams struct {
+	ID        int64
+	Nome      string
+	SenhaHash sql.NullString
+}
+
+// Transforma uma conta-sombra (senha_hash NULL) em conta normal ao se cadastrar
+// com o mesmo e-mail, preservando os pedidos já feitos como visitante.
+func (q *Queries) PromoverContaSombra(ctx context.Context, arg PromoverContaSombraParams) (Usuario, error) {
+	row := q.db.QueryRowContext(ctx, promoverContaSombra, arg.ID, arg.Nome, arg.SenhaHash)
+	var i Usuario
+	err := row.Scan(
+		&i.ID,
+		&i.Nome,
+		&i.Email,
+		&i.SenhaHash,
+		&i.Ativo,
+		&i.CriadoEm,
+		&i.Tipo,
+		&i.FotoPerfil,
+		&i.Bio,
+		&i.PremiumCortesiaAte,
+	)
+	return i, err
+}
+
 const atualizarBioFotografo = `-- name: atualizarBioFotografo :exec
 UPDATE usuarios SET bio = $2 WHERE id = $1
 `

@@ -13,6 +13,8 @@ export interface DadosAlbum {
   privado_rosto: boolean
   valor_album: string
   valor_unitario_fotografia: string
+  /** Ausente não altera; 0 remove a expiração; >0 expira em N dias a partir de hoje. */
+  vida_util_dias?: number
 }
 
 export const createAlbum = (data: DadosAlbum & { publico: boolean }) =>

@@ -297,3 +297,18 @@ ORDER BY s.id_pedido;
 SELECT COALESCE(SUM(s.valor), 0)::numeric(12,2)::text AS valor
 FROM pedidos_sobrepostos s
 WHERE s.id_pedido = $1;
+
+-- name: DefinirAcessoPedido :exec
+-- Grava o token do link mágico e o código curto de consulta no pedido.
+UPDATE pedidos SET acesso_token = $2, codigo = $3 WHERE id = $1;
+
+-- name: ObterPedidoPorToken :one
+SELECT * FROM pedidos WHERE acesso_token = $1;
+
+-- name: ObterPedidoPorEmailCodigo :one
+-- Consulta sem login: casa o código do pedido com o e-mail da conta-sombra.
+SELECT p.* FROM pedidos p
+INNER JOIN usuarios u ON u.id = p.id_cliente
+WHERE p.codigo = $2 AND LOWER(BTRIM(u.email)) = LOWER(BTRIM($1::text))
+ORDER BY p.id DESC
+LIMIT 1;

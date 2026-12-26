@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"image/jpeg"
 	"io"
 	"log"
@@ -162,7 +163,12 @@ type dadosAlbum struct {
 	PrivadoRosto            *bool   `json:"privado_rosto"`
 	ValorAlbum              *string `json:"valor_album"`
 	ValorUnitarioFotografia *string `json:"valor_unitario_fotografia"`
+	// VidaUtilDias: dias até o álbum expirar. 0 remove a expiração; nil não altera.
+	VidaUtilDias *int `json:"vida_util_dias"`
 }
+
+// maxVidaUtilDias limita a vida útil a ~10 anos (evita datas absurdas).
+const maxVidaUtilDias = 3650
 
 // validar confere e normaliza os campos presentes.
 func (d dadosAlbum) validar() (e db.EdicaoAlbum, err error) {
@@ -203,6 +209,17 @@ func (d dadosAlbum) validar() (e db.EdicaoAlbum, err error) {
 			return e, err
 		}
 		e.ValorUnitarioFotografia = &v
+	}
+	if d.VidaUtilDias != nil {
+		dias := *d.VidaUtilDias
+		if dias < 0 || dias > maxVidaUtilDias {
+			return e, fmt.Errorf("vida útil deve estar entre 0 e %d dias", maxVidaUtilDias)
+		}
+		var expira sql.NullTime
+		if dias > 0 {
+			expira = sql.NullTime{Time: time.Now().Add(time.Duration(dias) * 24 * time.Hour), Valid: true}
+		}
+		e.ExpiraEm = &expira
 	}
 	return e, nil
 }
@@ -249,6 +266,7 @@ func CreateAlbum(w http.ResponseWriter, r *http.Request) {
 	// Álbum liberado por rosto é sempre privado e depende da busca por rosto.
 	publico := req.Publico && !privadoRosto
 	buscaFacial := valorOu(dados.BuscaFacial, true) || privadoRosto
+	expiraEm := valorOu(dados.ExpiraEm, sql.NullTime{})
 	album, err := plataforma.CriarAlbum(r.Context(), db.CriarAlbumParams{
 		Titulo:                  *dados.Titulo,
 		Descricao:               sql.NullString{String: descricao, Valid: descricao != ""},
@@ -260,6 +278,7 @@ func CreateAlbum(w http.ResponseWriter, r *http.Request) {
 		PrivadoRosto:            privadoRosto,
 		ValorAlbum:              valorOu(dados.ValorAlbum, "0.00"),
 		ValorUnitarioFotografia: valorOu(dados.ValorUnitarioFotografia, "0.00"),
+		ExpiraEm:                expiraEm,
 	})
 	if respondeuLimite(w, err) {
 		return

@@ -33,6 +33,8 @@ type Albun struct {
 	CapaUrl                 sql.NullString
 	BuscaFacial             bool
 	PrivadoRosto            bool
+	ExpiraEm                sql.NullTime
+	AvisoExpiraEm           sql.NullTime
 }
 
 type AlbunsExcluido struct {
@@ -157,6 +159,8 @@ type Pedido struct {
 	RecebedorDefinido    bool
 	IDContaMp            sql.NullInt64
 	TaxaPlataforma       string
+	AcessoToken          sql.NullString
+	Codigo               sql.NullString
 }
 
 type PedidosFoto struct {

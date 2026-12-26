@@ -4,11 +4,24 @@ import type { DownloadLink, PedidoDetalhe, PedidoResumo, Pix, StatusPedido } fro
 export const listMyOrders = () =>
   api.get<{ pedidos: PedidoResumo[] }>('/orders').then((r) => r.data.pedidos)
 
-export const createOrder = (albumId: number, fotoIds: number[], token?: string) =>
+export const createOrder = (
+  albumId: number,
+  fotoIds: number[],
+  token?: string,
+  email?: string,
+) =>
   api.post<{ pedido_id: number; valor_total: string; fotos: number; status: StatusPedido }>(
     `/albums/${albumId}/orders`,
-    { foto_ids: fotoIds, token }
+    { foto_ids: fotoIds, token, email }
   ).then((r) => r.data)
+
+// Reacesso sem login: link mágico (token) abre a sessão da conta-sombra.
+export const orderAccess = (token: string) =>
+  api.post<{ pedido_id: number }>('/auth/order-access', { token }).then((r) => r.data)
+
+// Reacesso sem login: consulta por e-mail + código.
+export const orderLookup = (email: string, codigo: string) =>
+  api.post<{ pedido_id: number }>('/auth/order-lookup', { email, codigo }).then((r) => r.data)
 
 // Checkout Pro (redirect): devolve o init_point do Mercado Pago.
 export const createCheckout = (orderId: number) =>

@@ -31,6 +31,7 @@ export default function Register() {
   const [nome, setNome] = useState('')
   const [email, setEmail] = useState('')
   const [senha, setSenha] = useState('')
+  const [codigo, setCodigo] = useState('')
   const [erro, setErro] = useState('')
   const [loading, setLoading] = useState(false)
   const { loginWith } = useAuth()
@@ -42,7 +43,7 @@ export default function Register() {
     setErro('')
     setLoading(true)
     try {
-      const res = await register(nome, email, senha, tipo)
+      const res = await register(nome, email, senha, tipo, codigo.trim() || undefined)
       loginWith(res.user)
       navigate(redirect ?? (tipo === 'cliente' ? '/discover' : '/dashboard'))
     } catch (err) {
@@ -123,6 +124,22 @@ export default function Register() {
           />
           <p id="senha-dica" className="text-xs text-muted-foreground">Pelo menos 6 caracteres.</p>
         </div>
+        {tipo === 'cliente' && (
+          <div className="space-y-2">
+            <Label htmlFor="codigo">Código do pedido (opcional)</Label>
+            <Input
+              id="codigo"
+              autoCapitalize="characters"
+              spellCheck={false}
+              aria-describedby="codigo-dica"
+              value={codigo}
+              onChange={(e) => setCodigo(e.target.value)}
+            />
+            <p id="codigo-dica" className="text-xs text-muted-foreground">
+              Se você já comprou sem conta com este e-mail, informe o código recebido por e-mail para vincular suas compras.
+            </p>
+          </div>
+        )}
         {config.tem_termos && (
           <p className="text-xs text-muted-foreground">
             Ao criar a conta, você concorda com os{' '}

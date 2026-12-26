@@ -1,8 +1,8 @@
 import api from './client'
 import type { AuthResponse, ConviteInfo, TipoCadastro, User } from '../types'
 
-export const register = (nome: string, email: string, senha: string, tipo?: TipoCadastro) =>
-  api.post<AuthResponse>('/auth/register', { nome, email, senha, tipo }).then((r) => r.data)
+export const register = (nome: string, email: string, senha: string, tipo?: TipoCadastro, codigo?: string) =>
+  api.post<AuthResponse>('/auth/register', { nome, email, senha, tipo, codigo }).then((r) => r.data)
 
 export const login = (email: string, senha: string) =>
   api.post<AuthResponse>('/auth/login', { email, senha }).then((r) => r.data)

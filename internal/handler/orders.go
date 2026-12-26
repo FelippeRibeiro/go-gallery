@@ -3,10 +3,12 @@ package handler
 import (
 	"archive/zip"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"github.com/FelippeRibeiro/go-gallery/internal/db"
+	"github.com/FelippeRibeiro/go-gallery/internal/email"
 	"github.com/FelippeRibeiro/go-gallery/internal/middleware"
 	"github.com/FelippeRibeiro/go-gallery/internal/payment"
 	s3client "github.com/FelippeRibeiro/go-gallery/internal/s3"
@@ -95,14 +98,62 @@ func CreateOrder(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "id inválido")
 		return
 	}
-	userID := r.Context().Value(middleware.UserIDKey).(int64)
+	userID, autenticado := middleware.UserID(r.Context())
+	_, limitada := middleware.PedidoScope(r.Context())
+	// "guest": precisa de um pedido novo e de uma sessão LIMITADA a ele. Vale para
+	// o visitante (sem sessão) e para quem já está numa sessão limitada (compra
+	// sem conta) e compra de novo. Só a sessão plena (conta com senha) reaproveita
+	// pedidos e não recria sessão.
+	logadoPleno := autenticado && !limitada
 
 	var req struct {
 		FotoIDs []int64 `json:"foto_ids"`
 		Token   string  `json:"token"` // prova do unlock, em álbuns liberados por rosto
+		Email   string  `json:"email"` // compra sem conta (visitante)
 	}
 	if !lerJSON(w, r, &req) {
 		return
+	}
+
+	// Resolve a conta-sombra do comprador sem conta. Saber o e-mail NUNCA dá acesso
+	// aos pedidos já existentes da conta: a sessão é aberta só depois e fica limitada
+	// ao pedido criado agora (ver iniciarSessaoPedido mais abaixo). E-mails que já
+	// têm conta com senha exigem login.
+	guest := false
+	var sombra db.Usuario
+	switch {
+	case logadoPleno:
+		// fluxo normal de cliente/fotógrafo logado
+	case limitada:
+		// Já numa sessão limitada: compra outro pedido da mesma conta-sombra sem
+		// reinformar o e-mail; recebe nova sessão limitada ao novo pedido.
+		conta, err := db.GetQueries().ObterUsuarioPorID(r.Context(), userID)
+		if err != nil {
+			erroInterno(w, "erro ao criar pedido", err)
+			return
+		}
+		sombra, guest = conta, true
+	default:
+		// Visitante sem sessão: informa o e-mail.
+		email, err := validarEmail(req.Email)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "informe um e-mail válido para comprar sem conta")
+			return
+		}
+		if !limitePedidoVisitante.permitir(middleware.IP(r)) {
+			writeError(w, http.StatusTooManyRequests, msgMuitasTentativas)
+			return
+		}
+		conta, err := resolverContaSombra(r.Context(), email)
+		if errors.Is(err, errContaComSenha) {
+			writeError(w, http.StatusConflict, "este e-mail já tem conta — entre para comprar")
+			return
+		}
+		if err != nil {
+			erroInterno(w, "erro ao criar pedido", err)
+			return
+		}
+		userID, sombra, guest = conta.ID, conta, true
 	}
 
 	// Pedido + itens numa transação: o total cobrado nunca fica sem os itens
@@ -168,6 +219,14 @@ func CreateOrder(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else if !album.Publico {
+		// Guest (visitante ou sessão limitada a um pedido) só compra álbum público
+		// ou liberado por rosto — nunca pelo vínculo de cliente da conta. Assim um
+		// link/código antigo de uma conta (que depois virou cliente de um álbum
+		// privado) não dá acesso a esse álbum.
+		if guest {
+			writeError(w, http.StatusForbidden, "acesso negado")
+			return
+		}
 		temAcesso, err := qtx.VerificarAcessoClienteAlbum(r.Context(), userID, albumID)
 		if err != nil {
 			erroInterno(w, "erro ao criar pedido", err)
@@ -214,17 +273,22 @@ func CreateOrder(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "uma ou mais fotos escolhidas não estão mais à venda — atualize a página e selecione de novo")
 			return
 		}
-		// Remove as que o cliente já comprou neste álbum. Rede de segurança: o
-		// frontend já as bloqueia.
-		compradas, err := qtx.ListarFotoIDsCompradas(r.Context(), userID, albumID)
-		if err != nil {
-			erroInterno(w, "erro ao criar pedido", err)
-			return
-		}
-		fotos = slices.DeleteFunc(fotos, func(f db.Fotografia) bool { return slices.Contains(compradas, f.ID) })
-		if len(fotos) == 0 {
-			writeError(w, http.StatusConflict, "você já comprou essas fotos")
-			return
+		// Remove as que o cliente já comprou neste álbum (rede de segurança; o
+		// frontend já as bloqueia). Só para sessão plena: para um guest, revelar pelo
+		// erro o que aquele e-mail já comprou seria um vazamento de privacidade —
+		// quem sabe só o e-mail não deve descobrir as compras. O guest pode, no pior
+		// caso, comprar de novo uma foto (pagando por escolha própria).
+		if !guest {
+			compradas, err := qtx.ListarFotoIDsCompradas(r.Context(), userID, albumID)
+			if err != nil {
+				erroInterno(w, "erro ao criar pedido", err)
+				return
+			}
+			fotos = slices.DeleteFunc(fotos, func(f db.Fotografia) bool { return slices.Contains(compradas, f.ID) })
+			if len(fotos) == 0 {
+				writeError(w, http.StatusConflict, "você já comprou essas fotos")
+				return
+			}
 		}
 	}
 	if len(fotos) == 0 {
@@ -252,9 +316,20 @@ func CreateOrder(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Voltar ao álbum e finalizar de novo reaproveita o pedido em aberto.
-	pedido, err := qtx.ObterPedidoEquivalente(r.Context(), userID, albumID, total.String(), chaveFotos(fotos), quem.conta)
+	// Logado pleno: voltar ao álbum e finalizar de novo reaproveita o pedido em
+	// aberto. Guest (visitante/sessão limitada) SEMPRE cria um pedido novo: assim
+	// ninguém "pega carona" no pedido de outra pessoa repetindo a mesma seleção com
+	// o e-mail dela — a sessão fica limitada a este pedido recém-criado.
+	novoPedido := false
+	var acessoToken, codigo string
+	var pedido db.Pedido
+	if !guest {
+		pedido, err = qtx.ObterPedidoEquivalente(r.Context(), userID, albumID, total.String(), chaveFotos(fotos), quem.conta)
+	} else {
+		err = sql.ErrNoRows
+	}
 	if errors.Is(err, sql.ErrNoRows) {
+		novoPedido = true
 		pedido, err = qtx.CriarPedido(r.Context(), userID, albumID, total.String(), uuid.NewString())
 		for i := 0; err == nil && i < len(fotos); i++ {
 			v := fotos[i].ValorUnitario
@@ -263,6 +338,16 @@ func CreateOrder(w http.ResponseWriter, r *http.Request) {
 			}
 			err = qtx.CriarPedidoFoto(r.Context(), pedido.ID, fotos[i].ID, v)
 		}
+		// Pedido de visitante ganha token (link mágico) e código (consulta) para
+		// reacesso sem login.
+		if err == nil && guest {
+			acessoToken, codigo = uuid.NewString(), gerarCodigo()
+			err = qtx.DefinirAcessoPedido(r.Context(), db.DefinirAcessoPedidoParams{
+				ID:          pedido.ID,
+				AcessoToken: sql.NullString{String: acessoToken, Valid: true},
+				Codigo:      sql.NullString{String: codigo, Valid: true},
+			})
+		}
 	}
 	if err == nil {
 		err = tx.Commit()
@@ -270,6 +355,18 @@ func CreateOrder(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		erroInterno(w, "erro ao criar pedido", err)
 		return
+	}
+
+	// Sessão de visitante limitada a este pedido (não à conta inteira).
+	if guest {
+		if !iniciarSessaoPedido(w, sombra, pedido.ID) {
+			return
+		}
+	}
+
+	// Envia ao visitante o link mágico e o código para voltar e acessar depois.
+	if guest && novoPedido && acessoToken != "" {
+		go enviarAcessoPedido(sombra.Email, album.Titulo, acessoToken, codigo)
 	}
 
 	// Pedido gratuito não passa pelo gateway. Se falhar aqui, a tela do pedido
@@ -348,6 +445,11 @@ func pedidoDoUsuario(w http.ResponseWriter, r *http.Request) (*db.Pedido, bool) 
 		return nil, false
 	}
 	if pedido.IDCliente != r.Context().Value(middleware.UserIDKey).(int64) {
+		writeError(w, http.StatusForbidden, "acesso negado")
+		return nil, false
+	}
+	// Sessão de visitante/link/código só enxerga o pedido ao qual está limitada.
+	if escopo, ok := middleware.PedidoScope(r.Context()); ok && escopo != pedido.ID {
 		writeError(w, http.StatusForbidden, "acesso negado")
 		return nil, false
 	}
@@ -627,6 +729,16 @@ func ListMyOrders(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		erroInterno(w, "erro ao listar pedidos", err)
 		return
+	}
+	// Sessão limitada (visitante/link/código): mostra só o pedido liberado.
+	if escopo, ok := middleware.PedidoScope(r.Context()); ok {
+		apenas := pedidos[:0]
+		for _, p := range pedidos {
+			if p.ID == escopo {
+				apenas = append(apenas, p)
+			}
+		}
+		pedidos = apenas
 	}
 	for i := range pedidos {
 		if pedidos[i].CapaUrl.Valid {
@@ -960,5 +1072,68 @@ func DownloadOrderPhoto(w http.ResponseWriter, r *http.Request) {
 	}
 	if n, err := io.Copy(w, body); err != nil || (contentLength > 0 && n != contentLength) {
 		abortarDownload(pedido.ID, fmt.Errorf("foto %d: %d de %d bytes: %v", fotoID, n, contentLength, err))
+	}
+}
+
+// ─── Compra sem conta (conta-sombra) ────────────────────────────────────────────
+
+// limitePedidoVisitante limita pedidos de visitante por IP (anti-abuso).
+var limitePedidoVisitante = novoLimitador(10, 10*time.Minute)
+
+// errContaComSenha indica que o e-mail já tem conta com senha: o visitante deve
+// entrar, pois não dá para abrir uma sessão só com o e-mail.
+var errContaComSenha = errors.New("conta com senha")
+
+// resolverContaSombra acha a conta-sombra do e-mail (cliente sem senha) ou cria
+// uma. Se o e-mail já tem conta com senha, recusa com errContaComSenha.
+func resolverContaSombra(ctx context.Context, email string) (db.Usuario, error) {
+	q := db.GetQueries()
+	u, err := q.ObterUsuarioPorEmail(ctx, email)
+	if err == nil {
+		if u.SenhaHash.Valid {
+			return db.Usuario{}, errContaComSenha
+		}
+		return u, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return db.Usuario{}, err
+	}
+	return q.CriarCliente(ctx, db.CriarClienteParams{Nome: nomeDoEmail(email), Email: email, SenhaHash: sql.NullString{}})
+}
+
+// nomeDoEmail usa a parte antes do @ como nome provisório da conta-sombra.
+func nomeDoEmail(endereco string) string {
+	nome := endereco
+	if i := strings.IndexByte(endereco, '@'); i > 0 {
+		nome = endereco[:i]
+	}
+	if nome = strings.TrimSpace(nome); nome == "" {
+		return "Cliente"
+	}
+	return nome
+}
+
+// alfabetoCodigo evita caracteres ambíguos (0/O, 1/I).
+const alfabetoCodigo = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+// gerarCodigo cria um código curto e legível para a consulta de pedido.
+func gerarCodigo() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return uuid.NewString()[:8]
+	}
+	for i := range b {
+		b[i] = alfabetoCodigo[int(b[i])%len(alfabetoCodigo)]
+	}
+	return string(b)
+}
+
+// enviarAcessoPedido manda ao visitante o link mágico e o código de consulta.
+func enviarAcessoPedido(toEmail, albumTitulo, token, codigo string) {
+	if !email.Configurado() {
+		return
+	}
+	if err := email.EnviarAcessoPedido(toEmail, albumTitulo, token, codigo); err != nil {
+		log.Printf("[WARN] e-mail de acesso ao pedido para %s: %v", toEmail, err)
 	}
 }

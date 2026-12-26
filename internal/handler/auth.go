@@ -84,6 +84,18 @@ func iniciarSessao(w http.ResponseWriter, u db.Usuario) bool {
 	return true
 }
 
+// iniciarSessaoPedido abre uma sessão limitada a um único pedido (compra sem
+// conta, link mágico e consulta): dá acesso só àquele pedido, não à conta toda.
+func iniciarSessaoPedido(w http.ResponseWriter, u db.Usuario, pedidoID int64) bool {
+	token, err := middleware.GenerateTokenPedido(u, pedidoID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "erro ao gerar token")
+		return false
+	}
+	middleware.SetTokenCookie(w, token)
+	return true
+}
+
 // usuarioDaSessao devolve o ID do usuário do cookie, ou 0 se não houver sessão
 // válida. Serve para rotas públicas em que estar logado é opcional.
 func usuarioDaSessao(r *http.Request) int64 {
@@ -91,8 +103,10 @@ func usuarioDaSessao(r *http.Request) int64 {
 	if err != nil {
 		return 0
 	}
-	u, err := middleware.ValidarSessao(r.Context(), c.Value)
-	if err != nil {
+	u, escopo, err := middleware.ValidarSessao(r.Context(), c.Value)
+	// Sessão limitada a um pedido não vale como identidade plena (não loga, não
+	// aceita convite, não edita conta): para esses fins é como não ter sessão.
+	if err != nil || escopo != 0 {
 		return 0
 	}
 	return u.ID
@@ -101,10 +115,11 @@ func usuarioDaSessao(r *http.Request) int64 {
 // POST /api/auth/register
 func Register(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Nome  string `json:"nome"`
-		Email string `json:"email"`
-		Senha string `json:"senha"`
-		Tipo  string `json:"tipo"`
+		Nome   string `json:"nome"`
+		Email  string `json:"email"`
+		Senha  string `json:"senha"`
+		Tipo   string `json:"tipo"`
+		Codigo string `json:"codigo"` // só na promoção de conta-sombra (compra sem conta)
 	}
 	if !lerJSON(w, r, &req) {
 		return
@@ -152,7 +167,51 @@ func Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if existe {
-		writeError(w, http.StatusConflict, "email já cadastrado")
+		// Conta-sombra (comprou sem conta): em vez de recusar, promove-a a conta
+		// normal definindo nome e senha, preservando os pedidos já feitos.
+		alvo, errBusca := queries.ObterUsuarioPorEmail(r.Context(), email)
+		promovivel := errBusca == nil && !alvo.SenhaHash.Valid && alvo.Tipo == "cliente" && req.Tipo == "cliente"
+		if !promovivel {
+			writeError(w, http.StatusConflict, "email já cadastrado")
+			return
+		}
+		// Prova de posse do e-mail: o código de um pedido que este e-mail comprou
+		// (enviado ao e-mail na compra). Sem isso, qualquer um tomaria a conta.
+		codigo := normalizarCodigo(req.Codigo)
+		if codigo == "" {
+			writeError(w, http.StatusConflict, "este e-mail já comprou sem conta — informe o código de um pedido recebido por e-mail para criar a conta")
+			return
+		}
+		ped, errCod := queries.ObterPedidoPorEmailCodigo(r.Context(), db.ObterPedidoPorEmailCodigoParams{
+			Column1: email,
+			Codigo:  sql.NullString{String: codigo, Valid: true},
+		})
+		if errCod != nil && !errors.Is(errCod, sql.ErrNoRows) {
+			writeError(w, http.StatusInternalServerError, "erro ao criar conta")
+			return
+		}
+		if errors.Is(errCod, sql.ErrNoRows) || ped.IDCliente != alvo.ID {
+			writeError(w, http.StatusConflict, "código do pedido inválido para este e-mail")
+			return
+		}
+		hash, err := bcrypt.GenerateFromPassword([]byte(req.Senha), bcrypt.DefaultCost)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "erro ao processar senha")
+			return
+		}
+		user, err := queries.PromoverContaSombra(r.Context(), db.PromoverContaSombraParams{
+			ID:        alvo.ID,
+			Nome:      nome,
+			SenhaHash: sql.NullString{String: string(hash), Valid: true},
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "erro ao criar conta")
+			return
+		}
+		if !iniciarSessao(w, user) {
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"user": toUserDTO(user)})
 		return
 	}
 
@@ -262,6 +321,17 @@ func contaDaSessao(contas []db.Usuario, sessao int64) (db.Usuario, bool) {
 	return db.Usuario{}, false
 }
 
+// contaSombra devolve a conta-sombra (cliente que comprou sem conta, sem senha
+// definida) da lista, se houver.
+func contaSombra(contas []db.Usuario) (db.Usuario, bool) {
+	for _, u := range contas {
+		if u.Tipo == "cliente" && !u.SenhaHash.Valid {
+			return u, true
+		}
+	}
+	return db.Usuario{}, false
+}
+
 // POST /api/auth/invite — dados que a página de aceite precisa. Só responde a
 // quem tem um token válido, então não serve para descobrir quem tem conta. O
 // token vai no corpo para não aparecer em logs de acesso.
@@ -332,6 +402,15 @@ func AcceptInvite(w http.ResponseWriter, r *http.Request) {
 	if len(contas) > 0 {
 		user, ok = contaDaSessao(contas, usuarioDaSessao(r))
 		if !ok {
+			// Conta-sombra (comprou sem conta, sem senha): o token do convite NÃO
+			// serve para defini-la, pois o próprio fotógrafo que criou o convite o
+			// conhece — promover por aqui deixaria ele sequestrar as compras. A pessoa
+			// precisa criar a conta antes (em /register, com o código de um pedido, que
+			// o fotógrafo não conhece) e então aceitar o convite.
+			if _, ehSombra := contaSombra(contas); ehSombra {
+				writeError(w, http.StatusConflict, "este e-mail já tem compras sem conta — crie sua conta em /register com o código de um pedido e depois aceite o convite")
+				return
+			}
 			// Limite por e-mail, e não por convite: revogar e recriar o convite
 			// não pode render novas tentativas contra a mesma conta.
 			chave := normalizarEmail(convite.Email)
