@@ -35,6 +35,7 @@ type Albun struct {
 	PrivadoRosto            bool
 	ExpiraEm                sql.NullTime
 	AvisoExpiraEm           sql.NullTime
+	ExigeConvite            bool
 }
 
 type AlbunsExcluido struct {

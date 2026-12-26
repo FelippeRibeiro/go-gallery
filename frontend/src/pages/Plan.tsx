@@ -17,6 +17,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { useAuth } from '@/context/AuthContext'
 import { useConfig } from '@/context/ConfigContext'
 import { apiError, formatBRL } from '@/lib/format'
+import { preAbrirAba, concluirAba, cancelarAba } from '@/lib/redirect'
 import { formatData } from '@/lib/pedidos'
 import { formatArmazenamento, formatBytes, formatTaxa } from '@/lib/planos'
 import type { Plano, PlanoInfo } from '@/types'
@@ -123,13 +124,16 @@ export default function Plan() {
 
   if (!permitido) return <Navigate to="/dashboard" replace />
 
-  // Sai do site: o botão fica carregando até a outra página abrir.
+  // Abre o Mercado Pago em nova aba, para a pessoa voltar facilmente ao site.
   const sair = async (tipo: 'conta' | 'assinatura', endereco: () => Promise<string>) => {
     setIndo(tipo)
+    const aba = preAbrirAba()
     try {
-      window.location.assign(await endereco())
+      concluirAba(aba, await endereco())
     } catch (e) {
+      cancelarAba(aba)
       toast.error(apiError(e, 'Não foi possível abrir o Mercado Pago. Tente de novo.'))
+    } finally {
       setIndo(null)
     }
   }

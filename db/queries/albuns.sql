@@ -1,6 +1,6 @@
 -- name: CriarAlbum :one
-INSERT INTO albuns (titulo, descricao, data_evento, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, busca_facial, privado_rosto, expira_em)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+INSERT INTO albuns (titulo, descricao, data_evento, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, busca_facial, privado_rosto, expira_em, exige_convite)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 RETURNING *;
 
 -- name: ListarAlbunsPorFotografo :many
@@ -21,7 +21,7 @@ ORDER BY a.criado_em DESC;
 
 -- name: ListarAlbunsPublicos :many
 SELECT * FROM albuns
-WHERE publico = TRUE AND ativo = TRUE AND privado_rosto = FALSE
+WHERE publico = TRUE AND ativo = TRUE
   AND EXISTS (SELECT 1 FROM usuarios u WHERE u.id = albuns.id_fotografo AND u.ativo)
 ORDER BY criado_em DESC;
 
@@ -30,7 +30,7 @@ ORDER BY criado_em DESC;
 -- por link para mostrar o portão de reconhecimento (as fotos só saem no unlock).
 SELECT * FROM albuns
 WHERE albuns.id = $1 AND albuns.ativo = TRUE
-  AND (albuns.publico = TRUE OR albuns.privado_rosto = TRUE)
+  AND (albuns.publico = TRUE OR (albuns.privado_rosto = TRUE AND albuns.exige_convite = FALSE))
   AND EXISTS (SELECT 1 FROM usuarios u WHERE u.id = albuns.id_fotografo AND u.ativo);
 
 -- name: atualizarPublicoAlbum :one
@@ -50,7 +50,7 @@ ORDER BY a.criado_em DESC;
 
 -- name: ListarAlbunsPublicosPorFotografo :many
 SELECT * FROM albuns
-WHERE publico = TRUE AND ativo = TRUE AND privado_rosto = FALSE AND id_fotografo = $1
+WHERE publico = TRUE AND ativo = TRUE AND id_fotografo = $1
 ORDER BY criado_em DESC;
 
 -- ─── Fotografias ──────────────────────────────────────────────────────────────

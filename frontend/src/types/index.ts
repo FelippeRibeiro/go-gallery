@@ -20,6 +20,7 @@ export interface Album {
   Publico: boolean
   BuscaFacial: boolean
   PrivadoRosto: boolean
+  ExigeConvite: boolean
   CapaUrl: { String: string; Valid: boolean }
   ValorAlbum: string
   ValorUnitarioFotografia: string

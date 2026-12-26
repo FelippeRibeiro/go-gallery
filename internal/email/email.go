@@ -63,11 +63,6 @@ func LinkConvite(token string) string {
 	return appURL() + "/accept-invite?token=" + url.QueryEscape(token)
 }
 
-// LinkAcessoPedido é o link mágico que reabre a sessão do pedido do visitante.
-func LinkAcessoPedido(token string) string {
-	return appURL() + "/acesso/" + url.PathEscape(token)
-}
-
 // semControle troca quebras de linha e outros caracteres de controle por
 // espaço, para que um texto do usuário não crie cabeçalhos novos.
 func semControle(s string) string {
@@ -231,21 +226,6 @@ func EnviarConfirmacaoPedido(toEmail, albumTitulo string, downloadURL string) er
 		Link:      downloadURL,
 		Botao:     "Baixar fotos",
 		Rodape:    "Entre com a conta usada na compra para acessar o pedido.",
-	})
-}
-
-// EnviarAcessoPedido manda ao comprador sem conta o link mágico e o código de
-// consulta, para voltar e acessar as fotos sem criar senha.
-func EnviarAcessoPedido(toEmail, albumTitulo, token, codigo string) error {
-	return enviar(toEmail, "Acesso ao seu pedido: "+albumTitulo, conteudo{
-		Titulo:    "Seu pedido foi criado",
-		Antes:     "Guarde este e-mail para acessar as fotos do álbum",
-		Destaque:  albumTitulo,
-		Depois:    " sem precisar de conta.",
-		Instrucao: "Clique no botão para abrir seu pedido. Ou, em " + appURL() + "/consulta, informe seu e-mail e o código " + codigo + ".",
-		Link:      LinkAcessoPedido(token),
-		Botao:     "Acessar meu pedido",
-		Rodape:    "Qualquer pessoa com este link ou código acessa o pedido — não o compartilhe. Código: " + codigo,
 	})
 }
 

@@ -86,13 +86,18 @@ func albumEPapel(w http.ResponseWriter, r *http.Request) (db.Albun, string, bool
 		writeError(w, http.StatusInternalServerError, "erro ao verificar acesso")
 		return db.Albun{}, "", false
 	}
-	// Visitante só entra em álbum público ou liberado por rosto (este mostra o
-	// portão de reconhecimento; as fotos só saem no unlock).
-	if papel == papelVisitante && !album.Publico && !album.PrivadoRosto {
+	if papel == papelVisitante && exigeVinculo(album) {
 		writeError(w, http.StatusForbidden, "acesso negado")
 		return db.Albun{}, "", false
 	}
 	return album, papel, true
+}
+
+// exigeVinculo informa se só entra quem foi convidado (além de dono e
+// colaboradores). Nos demais álbuns o visitante entra; se as fotos são liberadas
+// por rosto, ele vê o portão de reconhecimento e elas só saem no unlock.
+func exigeVinculo(album db.Albun) bool {
+	return !album.Publico && (!album.PrivadoRosto || album.ExigeConvite)
 }
 
 // bloqueadoPorRosto informa se este papel precisa passar pelo portão de rosto
@@ -158,9 +163,10 @@ type dadosAlbum struct {
 	Descricao               *string `json:"descricao"`
 	DataEvento              *string `json:"data_evento"`
 	Lote                    *bool   `json:"lote"`
-	Publico                 bool    `json:"publico"` // só na criação; depois, PATCH /visibility
+	Publico                 *bool   `json:"publico"`
 	BuscaFacial             *bool   `json:"busca_facial"`
 	PrivadoRosto            *bool   `json:"privado_rosto"`
+	ExigeConvite            *bool   `json:"exige_convite"`
 	ValorAlbum              *string `json:"valor_album"`
 	ValorUnitarioFotografia *string `json:"valor_unitario_fotografia"`
 	// VidaUtilDias: dias até o álbum expirar. 0 remove a expiração; nil não altera.
@@ -173,8 +179,10 @@ const maxVidaUtilDias = 3650
 // validar confere e normaliza os campos presentes.
 func (d dadosAlbum) validar() (e db.EdicaoAlbum, err error) {
 	e.Lote = d.Lote
+	e.Publico = d.Publico
 	e.BuscaFacial = d.BuscaFacial
 	e.PrivadoRosto = d.PrivadoRosto
+	e.ExigeConvite = d.ExigeConvite
 	if d.Titulo != nil {
 		v, err := validarTexto("título", *d.Titulo, maxTituloLen, true)
 		if err != nil {
@@ -263,8 +271,8 @@ func CreateAlbum(w http.ResponseWriter, r *http.Request) {
 
 	descricao := valorOu(dados.Descricao, "")
 	privadoRosto := valorOu(dados.PrivadoRosto, false)
-	// Álbum liberado por rosto é sempre privado e depende da busca por rosto.
-	publico := req.Publico && !privadoRosto
+	publico := valorOu(dados.Publico, false)
+	// Álbum liberado por rosto depende da busca por rosto.
 	buscaFacial := valorOu(dados.BuscaFacial, true) || privadoRosto
 	expiraEm := valorOu(dados.ExpiraEm, sql.NullTime{})
 	album, err := plataforma.CriarAlbum(r.Context(), db.CriarAlbumParams{
@@ -276,6 +284,7 @@ func CreateAlbum(w http.ResponseWriter, r *http.Request) {
 		Publico:                 publico,
 		BuscaFacial:             buscaFacial,
 		PrivadoRosto:            privadoRosto,
+		ExigeConvite:            valorOu(dados.ExigeConvite, false) && privadoRosto && !publico,
 		ValorAlbum:              valorOu(dados.ValorAlbum, "0.00"),
 		ValorUnitarioFotografia: valorOu(dados.ValorUnitarioFotografia, "0.00"),
 		ExpiraEm:                expiraEm,
@@ -323,6 +332,9 @@ func UpdateAlbum(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "erro ao atualizar álbum")
 	default:
 		facial.Avisar() // a busca por rosto pode ter sido ligada ou desligada
+		if !album.Publico || album.PrivadoRosto {
+			ws.GetHub().FecharSala(albumID) // quem já estava na sala passa pela autorização
+		}
 		writeJSON(w, http.StatusOK, comURLAlbum(album))
 	}
 }
@@ -415,7 +427,8 @@ func UpdateVisibility(w http.ResponseWriter, r *http.Request) {
 	}
 	userID := r.Context().Value(middleware.UserIDKey).(int64)
 
-	if _, err := albumDoFotografo(r, albumID, userID); err != nil {
+	album, err := albumDoFotografo(r, albumID, userID)
+	if err != nil {
 		respondAlbumErr(w, err)
 		return
 	}
@@ -428,6 +441,10 @@ func UpdateVisibility(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Publico == nil {
 		writeError(w, http.StatusBadRequest, "informe se o álbum é público")
+		return
+	}
+	if *req.Publico && album.ExigeConvite {
+		writeError(w, http.StatusConflict, "este álbum é só para convidados — mude quem pode ver as fotos na edição do álbum")
 		return
 	}
 

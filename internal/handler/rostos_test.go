@@ -10,10 +10,15 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
 
 	"github.com/FelippeRibeiro/go-gallery/internal/db"
 	"github.com/FelippeRibeiro/go-gallery/internal/facial"
+	"github.com/FelippeRibeiro/go-gallery/internal/server"
 )
 
 // servicoFacial simula o serviço: devolve sempre os mesmos rostos ou o status.
@@ -71,6 +76,11 @@ func ligarFacial(t *testing.T) *servicoFacial {
 
 func (n *navegador) buscarRosto(consentimento string) (int, map[string]any) {
 	n.t.Helper()
+	return n.enviarSelfie("/api/faces/search", consentimento)
+}
+
+func (n *navegador) enviarSelfie(rota, consentimento string) (int, map[string]any) {
+	n.t.Helper()
 	var foto, corpo bytes.Buffer
 	if err := jpeg.Encode(&foto, image.NewRGBA(image.Rect(0, 0, 32, 32)), nil); err != nil {
 		n.t.Fatal(err)
@@ -80,7 +90,7 @@ func (n *navegador) buscarRosto(consentimento string) (int, map[string]any) {
 	parte, _ := form.CreateFormFile("file", "eu.jpg")
 	_, _ = parte.Write(foto.Bytes())
 	form.Close()
-	r := httptest.NewRequest("POST", "/api/faces/search", &corpo)
+	r := httptest.NewRequest("POST", rota, &corpo)
 	r.Header.Set("Content-Type", form.FormDataContentType())
 	return n.enviar(r)
 }
@@ -152,9 +162,7 @@ func TestBuscaPorRostoRespeitaAcesso(t *testing.T) {
 	conferir("dono", f, true)
 	conferir("convidado", convidado, true)
 	conferir("estranho", estranho, false)
-	if status, _ := novoNavegador(t).buscarRosto("true"); status != 401 {
-		t.Errorf("sem login: %d", status)
-	}
+	conferir("sem login", novoNavegador(t), false)
 
 	// Foto removida e álbum com a busca desligada saem na hora; os vetores são
 	// apagados na rodada seguinte.
@@ -260,5 +268,165 @@ func TestIndexacaoDeRostos(t *testing.T) {
 	}
 	if n, pronta := situacao(semArquivo); n != 1 || pronta {
 		t.Errorf("foto com erro: tentativas=%d pronta=%v", n, pronta)
+	}
+}
+
+// Os eventos do álbum levam a prévia de toda foto nova. Em álbum liberado por
+// rosto, só dono e colaboradores podem recebê-los.
+func TestWebSocketRespeitaAlbumPorRosto(t *testing.T) {
+	exigirBanco(t)
+	f, cliente := cadastrar(t, "fotografo"), cadastrar(t, "cliente")
+	srv := httptest.NewServer(server.New())
+	defer srv.Close()
+	conectar := func(n *navegador, album int64) (*websocket.Conn, int) {
+		t.Helper()
+		conn, res, err := websocket.DefaultDialer.Dial(fmt.Sprintf("ws%s/ws/albums/%d", strings.TrimPrefix(srv.URL, "http"), album),
+			http.Header{"Cookie": {n.cookie.Name + "=" + n.cookie.Value}})
+		if err != nil {
+			if res == nil {
+				t.Fatal(err)
+			}
+			return nil, res.StatusCode
+		}
+		t.Cleanup(func() { conn.Close() })
+		return conn, 101
+	}
+
+	porRosto := f.criarAlbum(map[string]any{"privado_rosto": true})
+	if _, err := db.GetDB().Exec(`INSERT INTO clientes_albuns (id_cliente, id_album) VALUES ($1, $2)`, cliente.id, porRosto); err != nil {
+		t.Fatal(err)
+	}
+	if _, status := conectar(cliente, porRosto); status != 403 {
+		t.Fatalf("convidado sem reconhecimento entrou na sala: %d", status)
+	}
+	if _, status := conectar(f, porRosto); status != 101 {
+		t.Fatalf("dono recusado: %d", status)
+	}
+
+	// Quem já estava conectado sai quando o álbum passa a ser liberado por rosto.
+	comum := f.criarAlbum(map[string]any{"publico": true})
+	conn, status := conectar(cliente, comum)
+	if status != 101 {
+		t.Fatalf("cliente recusado em álbum público: %d", status)
+	}
+	f.esperar(200, "PATCH", fmt.Sprintf("/api/albums/%d", comum), map[string]any{
+		"titulo": "Evento", "data_evento": "2026-01-10", "lote": false, "valor_unitario_fotografia": "10.00", "privado_rosto": true})
+	// Mostrar no site não abre as fotos, e deixar de ser por rosto tira do site.
+	rota := fmt.Sprintf("/api/albums/%d", comum)
+	f.esperar(200, "PATCH", rota+"/visibility", map[string]any{"publico": true})
+	if res := f.esperar(200, "PATCH", rota, map[string]any{"privado_rosto": false}); res["Publico"] != false {
+		t.Fatalf("álbum reaberto ao público: %v", res)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, _, err := conn.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseNoStatusReceived) {
+		t.Fatalf("conexão continuou aberta: %v", err)
+	}
+}
+
+// Quem compra em álbum por rosto não tem convite: o reconhecimento foi conferido
+// ao criar o pedido, e ele precisa poder ser pago.
+func TestPedidoDeAlbumPorRostoPodeSerPago(t *testing.T) {
+	exigirBanco(t)
+	f, cliente := cadastrar(t, "fotografo"), cadastrar(t, "cliente")
+	for _, porRosto := range []bool{true, false} {
+		album := f.criarAlbum(map[string]any{"privado_rosto": porRosto})
+		pedido := inserirPedido(t, cliente.id, album, inserirFoto(t, album, f.id))
+		if _, err := db.GetDB().Exec(`UPDATE pedidos SET status = 'pendente' WHERE id = $1`, pedido); err != nil {
+			t.Fatal(err)
+		}
+		res := cliente.esperar(200, "GET", fmt.Sprintf("/api/orders/%d", pedido), nil)
+		if barrado := strings.Contains(fmt.Sprint(res), "não tem mais acesso"); barrado == porRosto {
+			t.Errorf("privado_rosto=%v: barrado por falta de convite = %v", porRosto, barrado)
+		}
+	}
+}
+
+// Cada tipo de acesso: quem sabe que o evento existe, quem vê as fotos e quem as
+// encontra pelo rosto.
+func TestTiposDeAcessoDoAlbum(t *testing.T) {
+	exigirBanco(t)
+	s := ligarFacial(t)
+	f, convidado, estranho, anonimo := cadastrar(t, "fotografo"), cadastrar(t, "cliente"), cadastrar(t, "cliente"), novoNavegador(t)
+	const eixo = 23
+	s.rostos = []facial.Rosto{rosto(eixo, 1, 100)}
+
+	// O que cada pessoa consegue: entrar, ver quantas fotos, destravar e achar.
+	type visao struct {
+		entra    bool
+		fotos    int
+		destrava bool
+		acha     bool
+	}
+	for _, c := range []struct {
+		nome                         string
+		publico, porRosto, convite   bool
+		busca                        bool
+		listado                      bool
+		anonimo, estranho, convidado visao
+	}{
+		{"1 no site, só as suas", true, true, false, false, true,
+			visao{true, 0, true, true}, visao{true, 0, true, true}, visao{true, 0, true, true}},
+		{"2 no site, todos veem", true, false, false, false, true,
+			visao{true, 2, false, false}, visao{true, 2, false, false}, visao{true, 2, false, false}},
+		{"3 oculto, convidados", false, false, false, false, false,
+			visao{}, visao{}, visao{true, 2, false, false}},
+		{"3 com busca ligada", false, false, false, true, false,
+			visao{}, visao{}, visao{true, 2, false, true}},
+		{"4 oculto, só as suas", false, true, false, false, false,
+			visao{true, 0, true, true}, visao{true, 0, true, true}, visao{true, 0, true, true}},
+		{"5 convidados, só as suas", false, true, true, false, false,
+			visao{}, visao{}, visao{true, 0, true, true}},
+	} {
+		album := f.criarAlbum(map[string]any{"publico": c.publico, "privado_rosto": c.porRosto, "exige_convite": c.convite, "busca_facial": c.busca})
+		if _, err := db.GetDB().Exec(`INSERT INTO clientes_albuns (id_cliente, id_album) VALUES ($1, $2)`, convidado.id, album); err != nil {
+			t.Fatal(err)
+		}
+		minha, outra := inserirFoto(t, album, f.id), inserirFoto(t, album, f.id)
+		gravarRosto(t, minha, rosto(eixo, 0.9, 1))
+		gravarRosto(t, outra, rosto(eixo+1, 0.9, 1))
+
+		r := httptest.NewRecorder()
+		server.New().ServeHTTP(r, httptest.NewRequest("GET", "/api/public/albums", nil))
+		if listado := strings.Contains(r.Body.String(), fmt.Sprintf(`"ID":%d,`, album)); listado != c.listado {
+			t.Errorf("%s: no site = %v", c.nome, listado)
+		}
+
+		var token string
+		for quem, v := range map[string]struct {
+			n        *navegador
+			rota     string
+			esperado visao
+		}{
+			"anônimo":   {anonimo, "/api/public/albums/%d", c.anonimo},
+			"estranho":  {estranho, "/api/albums/%d", c.estranho},
+			"convidado": {convidado, "/api/albums/%d", c.convidado},
+		} {
+			var obtido visao
+			status, res := v.n.pedir("GET", fmt.Sprintf(v.rota, album), nil)
+			obtido.entra = status == 200
+			if fotos, ok := res["fotos"].([]any); ok {
+				obtido.fotos = len(fotos)
+			}
+			status, res = v.n.enviarSelfie(fmt.Sprintf("/api/albums/%d/faces/unlock", album), "true")
+			if obtido.destrava = status == 200; obtido.destrava {
+				token, _ = res["token"].(string)
+				if fotos := res["fotos"].([]any); len(fotos) != 1 || int64(fotos[0].(map[string]any)["id"].(float64)) != minha {
+					t.Errorf("%s, %s: o reconhecimento devolveu %v", c.nome, quem, fotos)
+				}
+			}
+			achadas := v.n.encontradas()
+			_, obtido.acha = achadas[minha]
+			if _, ok := achadas[outra]; ok {
+				t.Errorf("%s, %s: achou a foto de outra pessoa", c.nome, quem)
+			}
+			if obtido != v.esperado {
+				t.Errorf("%s, %s: %+v, esperado %+v", c.nome, quem, obtido, v.esperado)
+			}
+		}
+		// O token de um convidado não serve para quem não foi convidado.
+		if c.convite {
+			estranho.esperar(403, "POST", fmt.Sprintf("/api/albums/%d/orders", album), map[string]any{"foto_ids": []int64{minha}, "token": token})
+			f.esperar(409, "PATCH", fmt.Sprintf("/api/albums/%d/visibility", album), map[string]any{"publico": true})
+		}
 	}
 }

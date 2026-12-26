@@ -6,8 +6,8 @@ Guia para trabalhar neste repositório. Respostas em português.
 
 Go-Gallery: plataforma onde fotógrafos publicam álbuns de eventos e vendem fotos.
 O cliente vê prévias com marca d'água, paga com PIX ou cartão (Mercado Pago) e
-baixa os originais. Inclui busca por rosto (reconhecimento facial) e compra sem
-conta (guest checkout).
+baixa os originais. Inclui busca por rosto (reconhecimento facial). Comprar
+exige conta, criada num popup na hora da compra.
 
 ## Stack
 
@@ -24,7 +24,7 @@ conta (guest checkout).
   (Mercado Pago simulado p/ lab), `trafego` (proxy que grava tráfego no lab),
   `cleanup-s3`.
 - `internal/handler/` — handlers HTTP (um arquivo por área: `album`, `auth`,
-  `orders`, `pagamentos`, `upload`, `rostos`, `acesso`, `tarefas`, ...). Testes
+  `orders`, `pagamentos`, `upload`, `rostos`, `tarefas`, ...). Testes
   `*_test.go` moram aqui.
 - `internal/db/` — código gerado pelo sqlc + extensões manuais (ver abaixo).
 - `internal/middleware/` — auth/JWT, rate limit, etc.
@@ -77,12 +77,15 @@ cd frontend && npm ci && npm run dev   # http://localhost:5173
   manuais, senão a leitura quebra.
 - **Rotas e auth** ficam centralizadas em `internal/server/server.go`. O gargalo de
   autorização de pedido é `pedidoDoUsuario` (orders.go).
-- **Sessão:** JWT em cookie httpOnly. Além da sessão plena, existe a **sessão
-  limitada a um pedido** (claim `ped`), usada na compra sem conta — dá acesso só
-  àquele pedido. `RequireAuth` recusa sessão limitada; `AuthPedido` aceita as duas.
-- **Conta-sombra:** compra sem conta cria um `usuarios` tipo `cliente` com
-  `senha_hash NULL`; não loga por senha. O cadastro com o mesmo e-mail + código do
-  pedido a promove a conta plena.
+- **Sessão:** JWT em cookie httpOnly; `RequireAuth` exige, `OptionalAuth` aceita
+  visitante.
+- **Privacidade do álbum:** `publico` diz só se o evento aparece no site; ele **não**
+  garante que as fotos são abertas. Quem vê as fotos depende de `privado_rosto` (cada
+  um vê só as suas, via `/faces/unlock`) e `exige_convite`. No servidor, use
+  `exigeVinculo` e `bloqueadoPorRosto` (album.go), nunca `album.Publico` direto. Os
+  cinco tipos estão em `db/schema/019_acesso_album.sql` e em `TestTiposDeAcessoDoAlbum`.
+- **Colunas sem uso:** `pedidos.acesso_token` e `pedidos.codigo` sobraram da compra sem
+  conta, que foi removida.
 - **Tarefas de fundo** (`internal/handler/tarefas.go`): loop horário; rodam uma vez
   no boot. Expiração de álbum tem carência fixa de 15 dias.
 

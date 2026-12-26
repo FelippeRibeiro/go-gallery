@@ -2,7 +2,6 @@ package handler
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"log"
 	"time"
@@ -113,8 +112,7 @@ func AvisarExpiracao(ctx context.Context) {
 	if !email.Configurado() {
 		return // sem SMTP não marca nada: avisa quando o e-mail estiver ativo
 	}
-	rows, err := db.GetDB().QueryContext(ctx, `SELECT a.id, a.titulo, a.expira_em, p.id, u.email,
-			(u.senha_hash IS NULL) AS sombra, p.acesso_token
+	rows, err := db.GetDB().QueryContext(ctx, `SELECT a.id, a.titulo, a.expira_em, p.id, u.email
 		FROM albuns a
 		INNER JOIN pedidos p ON p.id_album = a.id AND p.status = 'pago'
 		INNER JOIN usuarios u ON u.id = p.id_cliente
@@ -131,15 +129,10 @@ func AvisarExpiracao(ctx context.Context) {
 		var albumID, pedidoID int64
 		var titulo, mail string
 		var expira time.Time
-		var sombra bool
-		var token sql.NullString
-		if rows.Scan(&albumID, &titulo, &expira, &pedidoID, &mail, &sombra, &token) != nil {
+		if rows.Scan(&albumID, &titulo, &expira, &pedidoID, &mail) != nil {
 			continue
 		}
 		link := fmt.Sprintf("%s/orders/%d", appBaseURL(), pedidoID)
-		if sombra && token.Valid {
-			link = email.LinkAcessoPedido(token.String)
-		}
 		avisos = append(avisos, aviso{mail, titulo, expira.Format("02/01/2006"), link})
 		marcar[albumID] = true
 	}

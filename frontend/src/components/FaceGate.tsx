@@ -64,7 +64,7 @@ export default function FaceGate({ album, onUnlocked }: { album: Album; onUnlock
         </div>
         <h1 className="font-display text-2xl font-extrabold tracking-tight">{album.Titulo}</h1>
         <p className="text-sm text-muted-foreground">
-          Este álbum é liberado por reconhecimento facial. Envie uma selfie para ver as fotos em que você aparece — só você consegue vê-las.
+          Este álbum é liberado por reconhecimento facial. Envie uma selfie para ver as fotos em que você aparece.
         </p>
       </div>
 

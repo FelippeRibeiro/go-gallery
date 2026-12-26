@@ -35,9 +35,9 @@ func (q *Queries) ContarPedidosDaFotografia(ctx context.Context, idFotografia in
 }
 
 const criarAlbum = `-- name: CriarAlbum :one
-INSERT INTO albuns (titulo, descricao, data_evento, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, busca_facial, privado_rosto, expira_em)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-RETURNING id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em
+INSERT INTO albuns (titulo, descricao, data_evento, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, busca_facial, privado_rosto, expira_em, exige_convite)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+RETURNING id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em, exige_convite
 `
 
 type CriarAlbumParams struct {
@@ -52,6 +52,7 @@ type CriarAlbumParams struct {
 	BuscaFacial             bool
 	PrivadoRosto            bool
 	ExpiraEm                sql.NullTime
+	ExigeConvite            bool
 }
 
 func (q *Queries) CriarAlbum(ctx context.Context, arg CriarAlbumParams) (Albun, error) {
@@ -67,6 +68,7 @@ func (q *Queries) CriarAlbum(ctx context.Context, arg CriarAlbumParams) (Albun, 
 		arg.BuscaFacial,
 		arg.PrivadoRosto,
 		arg.ExpiraEm,
+		arg.ExigeConvite,
 	)
 	var i Albun
 	err := row.Scan(
@@ -86,6 +88,7 @@ func (q *Queries) CriarAlbum(ctx context.Context, arg CriarAlbumParams) (Albun, 
 		&i.PrivadoRosto,
 		&i.ExpiraEm,
 		&i.AvisoExpiraEm,
+		&i.ExigeConvite,
 	)
 	return i, err
 }
@@ -154,7 +157,7 @@ func (q *Queries) DesativarFotografia(ctx context.Context, id int64) error {
 }
 
 const listarAlbunsColaborador = `-- name: ListarAlbunsColaborador :many
-SELECT a.id, a.titulo, a.descricao, a.data_evento, a.criado_em, a.ativo, a.id_fotografo, a.lote, a.valor_album, a.valor_unitario_fotografia, a.publico, a.capa_url, a.busca_facial, a.privado_rosto, a.expira_em, a.aviso_expira_em
+SELECT a.id, a.titulo, a.descricao, a.data_evento, a.criado_em, a.ativo, a.id_fotografo, a.lote, a.valor_album, a.valor_unitario_fotografia, a.publico, a.capa_url, a.busca_facial, a.privado_rosto, a.expira_em, a.aviso_expira_em, a.exige_convite
 FROM albuns a
 INNER JOIN fotografos_albuns fa ON fa.id_album = a.id
 WHERE fa.id_fotografo = $1 AND a.ativo = TRUE
@@ -187,6 +190,7 @@ func (q *Queries) ListarAlbunsColaborador(ctx context.Context, idFotografo int64
 			&i.PrivadoRosto,
 			&i.ExpiraEm,
 			&i.AvisoExpiraEm,
+			&i.ExigeConvite,
 		); err != nil {
 			return nil, err
 		}
@@ -202,7 +206,7 @@ func (q *Queries) ListarAlbunsColaborador(ctx context.Context, idFotografo int64
 }
 
 const listarAlbunsPorCliente = `-- name: ListarAlbunsPorCliente :many
-SELECT a.id, a.titulo, a.descricao, a.data_evento, a.criado_em, a.ativo, a.id_fotografo, a.lote, a.valor_album, a.valor_unitario_fotografia, a.publico, a.capa_url, a.busca_facial, a.privado_rosto, a.expira_em, a.aviso_expira_em
+SELECT a.id, a.titulo, a.descricao, a.data_evento, a.criado_em, a.ativo, a.id_fotografo, a.lote, a.valor_album, a.valor_unitario_fotografia, a.publico, a.capa_url, a.busca_facial, a.privado_rosto, a.expira_em, a.aviso_expira_em, a.exige_convite
 FROM albuns a
 INNER JOIN clientes_albuns ca ON ca.id_album = a.id
 WHERE ca.id_cliente = $1 AND a.ativo = TRUE
@@ -235,6 +239,7 @@ func (q *Queries) ListarAlbunsPorCliente(ctx context.Context, idCliente int64) (
 			&i.PrivadoRosto,
 			&i.ExpiraEm,
 			&i.AvisoExpiraEm,
+			&i.ExigeConvite,
 		); err != nil {
 			return nil, err
 		}
@@ -250,7 +255,7 @@ func (q *Queries) ListarAlbunsPorCliente(ctx context.Context, idCliente int64) (
 }
 
 const listarAlbunsPorFotografo = `-- name: ListarAlbunsPorFotografo :many
-SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em FROM albuns
+SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em, exige_convite FROM albuns
 WHERE id_fotografo = $1 AND ativo = TRUE
 ORDER BY criado_em DESC
 `
@@ -281,6 +286,7 @@ func (q *Queries) ListarAlbunsPorFotografo(ctx context.Context, idFotografo int6
 			&i.PrivadoRosto,
 			&i.ExpiraEm,
 			&i.AvisoExpiraEm,
+			&i.ExigeConvite,
 		); err != nil {
 			return nil, err
 		}
@@ -296,8 +302,8 @@ func (q *Queries) ListarAlbunsPorFotografo(ctx context.Context, idFotografo int6
 }
 
 const listarAlbunsPublicos = `-- name: ListarAlbunsPublicos :many
-SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em FROM albuns
-WHERE publico = TRUE AND ativo = TRUE AND privado_rosto = FALSE
+SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em, exige_convite FROM albuns
+WHERE publico = TRUE AND ativo = TRUE
   AND EXISTS (SELECT 1 FROM usuarios u WHERE u.id = albuns.id_fotografo AND u.ativo)
 ORDER BY criado_em DESC
 `
@@ -328,6 +334,7 @@ func (q *Queries) ListarAlbunsPublicos(ctx context.Context) ([]Albun, error) {
 			&i.PrivadoRosto,
 			&i.ExpiraEm,
 			&i.AvisoExpiraEm,
+			&i.ExigeConvite,
 		); err != nil {
 			return nil, err
 		}
@@ -343,8 +350,8 @@ func (q *Queries) ListarAlbunsPublicos(ctx context.Context) ([]Albun, error) {
 }
 
 const listarAlbunsPublicosPorFotografo = `-- name: ListarAlbunsPublicosPorFotografo :many
-SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em FROM albuns
-WHERE publico = TRUE AND ativo = TRUE AND privado_rosto = FALSE AND id_fotografo = $1
+SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em, exige_convite FROM albuns
+WHERE publico = TRUE AND ativo = TRUE AND id_fotografo = $1
 ORDER BY criado_em DESC
 `
 
@@ -374,6 +381,7 @@ func (q *Queries) ListarAlbunsPublicosPorFotografo(ctx context.Context, idFotogr
 			&i.PrivadoRosto,
 			&i.ExpiraEm,
 			&i.AvisoExpiraEm,
+			&i.ExigeConvite,
 		); err != nil {
 			return nil, err
 		}
@@ -430,7 +438,7 @@ func (q *Queries) ListarFotografiasPorAlbum(ctx context.Context, idAlbum int64) 
 }
 
 const obterAlbumPorID = `-- name: ObterAlbumPorID :one
-SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em FROM albuns
+SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em, exige_convite FROM albuns
 WHERE id = $1 AND ativo = TRUE
 `
 
@@ -454,14 +462,15 @@ func (q *Queries) ObterAlbumPorID(ctx context.Context, id int64) (Albun, error) 
 		&i.PrivadoRosto,
 		&i.ExpiraEm,
 		&i.AvisoExpiraEm,
+		&i.ExigeConvite,
 	)
 	return i, err
 }
 
 const obterAlbumPublico = `-- name: ObterAlbumPublico :one
-SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em FROM albuns
+SELECT id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em, exige_convite FROM albuns
 WHERE albuns.id = $1 AND albuns.ativo = TRUE
-  AND (albuns.publico = TRUE OR albuns.privado_rosto = TRUE)
+  AND (albuns.publico = TRUE OR (albuns.privado_rosto = TRUE AND albuns.exige_convite = FALSE))
   AND EXISTS (SELECT 1 FROM usuarios u WHERE u.id = albuns.id_fotografo AND u.ativo)
 `
 
@@ -487,6 +496,7 @@ func (q *Queries) ObterAlbumPublico(ctx context.Context, id int64) (Albun, error
 		&i.PrivadoRosto,
 		&i.ExpiraEm,
 		&i.AvisoExpiraEm,
+		&i.ExigeConvite,
 	)
 	return i, err
 }
@@ -542,7 +552,7 @@ func (q *Queries) associarClienteAlbum(ctx context.Context, arg associarClienteA
 
 const atualizarCapaAlbum = `-- name: atualizarCapaAlbum :one
 UPDATE albuns SET capa_url = $2 WHERE id = $1
-RETURNING id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em
+RETURNING id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em, exige_convite
 `
 
 type atualizarCapaAlbumParams struct {
@@ -570,6 +580,7 @@ func (q *Queries) atualizarCapaAlbum(ctx context.Context, arg atualizarCapaAlbum
 		&i.PrivadoRosto,
 		&i.ExpiraEm,
 		&i.AvisoExpiraEm,
+		&i.ExigeConvite,
 	)
 	return i, err
 }
@@ -591,7 +602,7 @@ func (q *Queries) atualizarOrdemFotografia(ctx context.Context, arg atualizarOrd
 
 const atualizarPublicoAlbum = `-- name: atualizarPublicoAlbum :one
 UPDATE albuns SET publico = $2 WHERE id = $1
-RETURNING id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em
+RETURNING id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote, valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em, exige_convite
 `
 
 type atualizarPublicoAlbumParams struct {
@@ -619,6 +630,7 @@ func (q *Queries) atualizarPublicoAlbum(ctx context.Context, arg atualizarPublic
 		&i.PrivadoRosto,
 		&i.ExpiraEm,
 		&i.AvisoExpiraEm,
+		&i.ExigeConvite,
 	)
 	return i, err
 }

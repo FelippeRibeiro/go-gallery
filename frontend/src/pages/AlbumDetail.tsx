@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { useParams, Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { useParams, Link, useNavigate, useLocation } from 'react-router-dom'
 import {
-  ArrowLeft, Calendar, Check, DollarSign, Globe, ImagePlus, Images,
-  Loader2, Lock, Mail, Pencil, ScanFace, ShoppingCart, Users, X,
+  ArrowLeft, Calendar, Check, DollarSign, ImagePlus, Images,
+  Loader2, Mail, Pencil, ShoppingCart, Users, X,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import {
@@ -37,7 +37,10 @@ import { formatEventDate } from '@/lib/dates'
 import { apiError, formatBRL } from '@/lib/format'
 import { getAlbum, getPublicAlbum, updateVisibility, deletePhoto, uploadCover, reorderPhotos } from '@/api/albums'
 import { createOrder } from '@/api/orders'
-import { me } from '@/api/auth'
+import { unlockAlbumFaces } from '@/api/faces'
+import { rotuloAcesso } from '@/lib/acesso'
+import { selfieParaAlbum } from '@/lib/faceSession'
+import { me, register } from '@/api/auth'
 import type { Album, Foto, FotoPublica } from '@/types'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -74,21 +77,27 @@ function AlbumDetailSkeleton() {
 
 function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, vendaDisponivel, authenticated, tokenRosto }: { album: Album; vendaDisponivel: boolean; fotos: FotoPublica[]; compradas: number[]; comprado: boolean; authenticated: boolean; tokenRosto?: string | null }) {
   const navigate = useNavigate()
-  const { loginWith } = useAuth()
-  // ?selecionar=1,2 chega da busca por rosto com as fotos já marcadas.
-  const [searchParams] = useSearchParams()
+  const { loginWith, login } = useAuth()
+  // A busca por rosto manda as fotos já marcadas pelo estado da navegação, e não
+  // pela URL: assim os ids não vão para links copiados nem para logs.
+  const location = useLocation()
   const [selected, setSelected] = useState<Set<number>>(() => {
     if (!vendaDisponivel || album.Lote) return new Set()
-    const pedidas = new Set((searchParams.get('selecionar') ?? '').split(',').map(Number))
+    const pedidas = new Set((location.state as { selecionar?: number[] } | null)?.selecionar ?? [])
     return new Set(allFotos.filter((f) => pedidas.has(f.id) && !compradas.includes(f.id)).map((f) => f.id))
   })
   const [selectMode, setSelectMode] = useState(selected.size > 0)
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null)
   const [ordering, setOrdering] = useState(false)
-  // Compra sem conta: coleta o e-mail antes de criar o pedido.
-  const [guestOpen, setGuestOpen] = useState(false)
-  const [guestEmail, setGuestEmail] = useState('')
-  const [guestErr, setGuestErr] = useState('')
+  // Comprar exige conta: ao finalizar sem estar logado, abre um popup de cadastro
+  // (nome, e-mail, senha) ou login, e a compra segue com a seleção preservada.
+  const [authOpen, setAuthOpen] = useState(false)
+  const [authModo, setAuthModo] = useState<'criar' | 'entrar'>('criar')
+  const [authNome, setAuthNome] = useState('')
+  const [authEmail, setAuthEmail] = useState('')
+  const [authSenha, setAuthSenha] = useState('')
+  const [authErr, setAuthErr] = useState('')
+  const [authLoading, setAuthLoading] = useState(false)
 
   // Fotos já compradas continuam visíveis na lista, mas não podem ser
   // selecionadas novamente para uma nova compra.
@@ -129,16 +138,17 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, vendaDis
     ? Number(album.ValorAlbum)
     : selected.size * unitPrice
 
-  const finalizar = async (email?: string) => {
+  // Fotos que ainda podem ser selecionadas (as já compradas ficam de fora).
+  const selecionaveis = fotos.filter((f) => !compradasSet.has(f.id)).map((f) => f.id)
+  const todasSelecionadas = selecionaveis.length > 0 && selecionaveis.every((id) => selected.has(id))
+  const selecionarTodas = () => { setSelectMode(true); setSelected(new Set(selecionaveis)) }
+  const limparSelecao = () => setSelected(new Set())
+
+  const finalizar = async () => {
     setOrdering(true)
     try {
       const fotoIds = album.Lote ? [] : Array.from(selected)
-      const result = await createOrder(album.ID, fotoIds, tokenRosto ?? undefined, email)
-      // Visitante: o backend abriu a sessão da conta-sombra; sincroniza o contexto
-      // antes de navegar para o pedido (senão a rota protegida manda ao login).
-      if (email) {
-        try { loginWith(await me()) } catch { /* segue; a tela do pedido revalida */ }
-      }
+      const result = await createOrder(album.ID, fotoIds, tokenRosto ?? undefined)
       toast.success(result.status === 'pago'
         ? 'Tudo certo! Suas fotos já estão liberadas.'
         : 'Pedido criado! Escolha a forma de pagamento.')
@@ -151,24 +161,37 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, vendaDis
     }
   }
 
-  // Visitante: coleta o e-mail e compra sem conta. Logado: segue direto.
+  // Sem conta: abre o popup de cadastro/login. Logado: segue direto.
   const handleFinalize = () => {
     if (!authenticated) {
-      setGuestErr('')
-      setGuestOpen(true)
+      setAuthErr('')
+      setAuthOpen(true)
       return
     }
     finalizar()
   }
 
-  const confirmarGuest = async () => {
-    const email = guestEmail.trim()
-    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
-      setGuestErr('Informe um e-mail válido')
-      return
+  const concluirAuth = async () => {
+    setAuthErr('')
+    const email = authEmail.trim()
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { setAuthErr('Informe um e-mail válido'); return }
+    if (!authSenha) { setAuthErr('Informe sua senha'); return }
+    if (authModo === 'criar' && authNome.trim() === '') { setAuthErr('Informe seu nome'); return }
+    setAuthLoading(true)
+    try {
+      if (authModo === 'criar') {
+        await register(authNome.trim(), email, authSenha, 'cliente')
+        loginWith(await me())
+      } else {
+        await login(email, authSenha)
+      }
+      setAuthOpen(false)
+      await finalizar()
+    } catch (e) {
+      setAuthErr(apiError(e, authModo === 'criar' ? 'Não foi possível criar a conta.' : 'E-mail ou senha incorretos.'))
+    } finally {
+      setAuthLoading(false)
     }
-    setGuestOpen(false)
-    await finalizar(email)
   }
 
   return (
@@ -224,13 +247,10 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, vendaDis
         </p>
       )}
 
-      {/* Visitante deslogado: pode comprar sem conta informando o e-mail */}
+      {/* Visitante deslogado: seleciona e finaliza; a conta é criada na hora */}
       {!authenticated && vendaDisponivel && fotos.length > 0 && (
         <p className="text-sm text-muted-foreground">
-          Selecione as fotos e compre informando só o seu e-mail — não precisa de conta.{' '}
-          <Link to="/consulta" className="text-primary hover:underline font-medium">
-            Já comprou? Acesse seu pedido
-          </Link>.
+          Selecione as fotos e finalize — você cria sua conta na hora, é rápido.
         </p>
       )}
 
@@ -274,6 +294,11 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, vendaDis
             {selectMode ? 'Clique nas fotos para selecionar' : 'Ative a seleção para escolher fotos'}
           </p>
           <div className="flex items-center gap-2">
+            {selecionaveis.length > 0 && (
+              <Button variant="outline" size="sm" onClick={todasSelecionadas ? limparSelecao : selecionarTodas}>
+                {todasSelecionadas ? 'Limpar seleção' : 'Selecionar todas'}
+              </Button>
+            )}
             <Label htmlFor="select-mode" className="text-sm cursor-pointer">
               Modo seleção
             </Label>
@@ -365,39 +390,41 @@ function ClientAlbumView({ album, fotos: allFotos, compradas, comprado, vendaDis
         </div>
       )}
 
-      {/* Compra sem conta: coleta do e-mail */}
-      <Dialog open={guestOpen} onOpenChange={setGuestOpen}>
+      {/* Sem conta: cadastro mínimo (nome, e-mail, senha) ou login; a compra segue */}
+      <Dialog open={authOpen} onOpenChange={setAuthOpen}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>Comprar sem conta</DialogTitle>
+            <DialogTitle>{authModo === 'criar' ? 'Criar conta para comprar' : 'Entrar para comprar'}</DialogTitle>
             <DialogDescription>
-              Informe seu e-mail para concluir a compra. Enviaremos um link e um código
-              para você acessar suas fotos depois, sem precisar criar conta.
+              {authModo === 'criar'
+                ? 'Leva menos de um minuto. Depois da compra, suas fotos ficam no seu pedido.'
+                : 'Entre na sua conta para concluir a compra.'}
             </DialogDescription>
           </DialogHeader>
-          <div className="space-y-2">
-            <Label htmlFor="guest-email">Seu e-mail</Label>
-            <Input
-              id="guest-email"
-              type="email"
-              value={guestEmail}
-              onChange={(e) => setGuestEmail(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') confirmarGuest() }}
-              placeholder="voce@exemplo.com"
-              autoFocus
-            />
-            {guestErr && <p role="alert" className="text-sm text-destructive">{guestErr}</p>}
+          <div className="space-y-3">
+            {authModo === 'criar' && (
+              <div className="space-y-1.5">
+                <Label htmlFor="auth-nome">Nome</Label>
+                <Input id="auth-nome" value={authNome} onChange={(e) => setAuthNome(e.target.value)} placeholder="Seu nome" autoFocus />
+              </div>
+            )}
+            <div className="space-y-1.5">
+              <Label htmlFor="auth-email">E-mail</Label>
+              <Input id="auth-email" type="email" value={authEmail} onChange={(e) => setAuthEmail(e.target.value)} placeholder="voce@exemplo.com" autoFocus={authModo === 'entrar'} />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="auth-senha">Senha</Label>
+              <Input id="auth-senha" type="password" value={authSenha} onChange={(e) => setAuthSenha(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') concluirAuth() }} placeholder="Sua senha" />
+            </div>
+            {authErr && <p role="alert" className="text-sm text-destructive">{authErr}</p>}
+            <button type="button" className="text-sm text-primary hover:underline" onClick={() => { setAuthErr(''); setAuthModo(authModo === 'criar' ? 'entrar' : 'criar') }}>
+              {authModo === 'criar' ? 'Já tenho conta — entrar' : 'Não tenho conta — criar'}
+            </button>
           </div>
-          <DialogFooter className="gap-2 sm:gap-0">
-            <Button
-              variant="outline"
-              onClick={() => navigate(`/login?redirect=${encodeURIComponent(`/albums/${album.ID}`)}`)}
-            >
-              Tenho conta
-            </Button>
-            <Button onClick={confirmarGuest} disabled={ordering}>
-              {ordering && <Loader2 className="h-4 w-4 animate-spin mr-2" />}
-              Continuar
+          <DialogFooter>
+            <Button onClick={concluirAuth} disabled={authLoading} className="w-full">
+              {authLoading && <Loader2 className="h-4 w-4 animate-spin mr-2" />}
+              {authModo === 'criar' ? 'Criar conta e continuar' : 'Entrar e continuar'}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -480,6 +507,8 @@ function PhotographerAlbumView({ album: initialAlbum, fotos, setFotos }: { album
     }
   }
 
+  const acesso = rotuloAcesso(album)
+
   const handleVisibilityToggle = async (publico: boolean) => {
     setVisibilityLoading(true)
     try {
@@ -549,13 +578,8 @@ function PhotographerAlbumView({ album: initialAlbum, fotos, setFotos }: { album
                 {album.Lote ? 'Álbum completo' : 'Por foto'}
               </Badge>
               <Badge variant="outline" className="gap-1">
-                {album.Publico ? <><Globe className="h-3 w-3" /> Público</> : <><Lock className="h-3 w-3" /> Privado</>}
+                <acesso.Icone className="h-3 w-3" /> {acesso.texto}
               </Badge>
-              {album.PrivadoRosto && (
-                <Badge variant="outline" className="gap-1">
-                  <ScanFace className="h-3 w-3" /> Por rosto
-                </Badge>
-              )}
             </div>
             {album.Descricao?.Valid && (
               <p className="text-sm text-muted-foreground mb-2">{album.Descricao.String}</p>
@@ -580,12 +604,14 @@ function PhotographerAlbumView({ album: initialAlbum, fotos, setFotos }: { album
         {/* Owner-only controls */}
         {isOwner && (
           <div className="flex flex-wrap gap-2 shrink-0">
-            <div className="flex items-center gap-2 rounded-lg border px-3 py-2">
-              <Label htmlFor="visibility" className="text-sm cursor-pointer select-none">
-                {album.Publico ? 'Público' : 'Privado'}
-              </Label>
-              <Switch id="visibility" checked={album.Publico} disabled={visibilityLoading} onCheckedChange={handleVisibilityToggle} />
-            </div>
+            {!album.PrivadoRosto && (
+              <div className="flex items-center gap-2 rounded-lg border px-3 py-2">
+                <Label htmlFor="visibility" className="text-sm cursor-pointer select-none">
+                  {album.Publico ? 'Público' : 'Privado'}
+                </Label>
+                <Switch id="visibility" checked={album.Publico} disabled={visibilityLoading} onCheckedChange={handleVisibilityToggle} />
+              </div>
+            )}
 
             <Button variant="outline" size="sm" asChild>
               <Link to={`/albums/${albumId}/edit`}>
@@ -702,7 +728,7 @@ function fotoDoEvento(foto: FotoPublica, albumId: number): Foto {
 export default function AlbumDetail() {
   const { id } = useParams<{ id: string }>()
   const albumId = Number(id)
-  const { isAuthenticated } = useAuth()
+  const { isAuthenticated, user } = useAuth()
 
   const [album, setAlbum] = useState<Album | null>(null)
   const [fotosGestao, setFotosGestao] = useState<Foto[]>([])
@@ -712,6 +738,8 @@ export default function AlbumDetail() {
   const [vendaDisponivel, setVendaDisponivel] = useState(true)
   const [bloqueadoRosto, setBloqueadoRosto] = useState(false)
   const [tokenRosto, setTokenRosto] = useState<string | null>(null)
+  // Destrava sozinho com a selfie já enviada na busca por rosto, sem pedir de novo.
+  const [tentandoRosto, setTentandoRosto] = useState(false)
   const [mode, setMode] = useState<ViewMode>('view')
   const [loading, setLoading] = useState(true)
   const [erro, setErro] = useState<'ausente' | 'falha' | null>(null)
@@ -768,6 +796,30 @@ export default function AlbumDetail() {
     return () => { pedidoAtual.current++ }
   }, [load])
 
+  // Veio da busca por rosto: reaproveita a selfie já enviada para destravar o
+  // álbum, sem pedir o reconhecimento de novo. Se falhar, cai no FaceGate.
+  // tentandoRosto fica fora das dependências: incluí-lo cancelaria a própria busca.
+  const precisaRosto = !loading && !erro && bloqueadoRosto
+  const usuarioId = user?.id ?? 0
+  useEffect(() => {
+    const selfie = precisaRosto ? selfieParaAlbum(usuarioId, albumId) : null
+    if (!selfie) return
+    let vivo = true
+    setTentandoRosto(true)
+    unlockAlbumFaces(albumId, selfie)
+      .then((dados) => {
+        if (!vivo || !dados.encontrou || dados.fotos.length === 0) return
+        setFotosPublicas(dados.fotos)
+        setTokenRosto(dados.token ?? '')
+        setCompradas(dados.compradas ?? [])
+        setComprado(dados.comprado ?? false)
+        setVendaDisponivel(dados.venda_disponivel ?? true)
+      })
+      .catch(() => { /* cai no FaceGate manual */ })
+      .finally(() => { if (vivo) setTentandoRosto(false) })
+    return () => { vivo = false; setTentandoRosto(false) }
+  }, [precisaRosto, albumId, usuarioId])
+
   // Em álbum liberado por rosto, o cliente só deve ver as fotos em que foi
   // reconhecido — nada de receber fotos novas por push.
   useAlbumSocket(albumId, isAuthenticated && !loading && !erro && !(bloqueadoRosto && mode === 'view'), {
@@ -783,6 +835,15 @@ export default function AlbumDetail() {
   })
 
   if (loading) return <PublicOrAppLayout><AlbumDetailSkeleton /></PublicOrAppLayout>
+
+  if (tentandoRosto) return (
+    <PublicOrAppLayout>
+      <div role="status" className="mx-auto max-w-md space-y-4 py-16 text-center">
+        <Loader2 className="mx-auto h-6 w-6 animate-spin text-primary" aria-hidden="true" />
+        <p className="text-sm text-muted-foreground">Abrindo suas fotos neste álbum…</p>
+      </div>
+    </PublicOrAppLayout>
+  )
 
   if (erro || !album) return (
     <PublicOrAppLayout>

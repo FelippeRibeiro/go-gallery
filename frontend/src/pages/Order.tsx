@@ -10,6 +10,7 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { apiError, formatBRL } from '@/lib/format'
+import { preAbrirAba, concluirAba, cancelarAba } from '@/lib/redirect'
 import { STATUS_PEDIDO, plural } from '@/lib/pedidos'
 import { toast } from 'sonner'
 
@@ -186,14 +187,18 @@ export default function Order() {
     setPayLoading('card')
     setPayErro('')
     setOutroPedido(null)
+    // Abre o checkout do Mercado Pago em nova aba, para a pessoa voltar ao site.
+    const aba = preAbrirAba()
     try {
       const { init_point } = await createCheckout(orderId)
-      window.location.href = init_point
+      concluirAba(aba, init_point)
     } catch (e) {
+      cancelarAba(aba)
       setPayErro(apiError(e, 'Não foi possível abrir o checkout. Tente de novo.'))
       setOutroPedido(pedidoEmAberto(e))
-      setPayLoading(null)
       atualizar().catch(() => undefined)
+    } finally {
+      setPayLoading(null)
     }
   }
 

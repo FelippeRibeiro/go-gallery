@@ -9,15 +9,20 @@ export interface DadosAlbum {
   descricao: string
   data_evento: string
   lote: boolean
+  /** O evento aparece no site. Quem vê as fotos depende dos campos abaixo. */
+  publico: boolean
   busca_facial: boolean
+  /** Cada pessoa vê só as fotos em que aparece. */
   privado_rosto: boolean
+  /** Com privado_rosto: só convidados passam pelo reconhecimento. */
+  exige_convite: boolean
   valor_album: string
   valor_unitario_fotografia: string
   /** Ausente não altera; 0 remove a expiração; >0 expira em N dias a partir de hoje. */
   vida_util_dias?: number
 }
 
-export const createAlbum = (data: DadosAlbum & { publico: boolean }) =>
+export const createAlbum = (data: DadosAlbum) =>
   api.post<Album>('/albums', data).then((r) => r.data)
 
 export const updateAlbum = (id: number, data: Partial<DadosAlbum>) =>

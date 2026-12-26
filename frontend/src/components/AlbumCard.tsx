@@ -1,7 +1,8 @@
 import { Link } from 'react-router-dom'
-import { Globe, Images, Lock } from 'lucide-react'
+import { Images, ScanFace } from 'lucide-react'
 import SkeletonImage from '@/components/SkeletonImage'
 import { Skeleton } from '@/components/ui/skeleton'
+import { rotuloAcesso } from '@/lib/acesso'
 import { formatEventDate } from '@/lib/dates'
 import { formatBRL } from '@/lib/format'
 import { cn } from '@/lib/utils'
@@ -26,6 +27,7 @@ export function albumPrice(album: Album): string {
 }
 
 export default function AlbumCard({ album, fotografo, showVisibility, eager, featured }: Props) {
+  const acesso = rotuloAcesso(album)
   const descricao = album.Descricao?.Valid ? album.Descricao.String : ''
 
   return (
@@ -66,8 +68,14 @@ export default function AlbumCard({ album, fotografo, showVisibility, eager, fea
           <span>{albumPrice(album)}</span>
           {showVisibility && (
             <span className="flex items-center gap-1.5 text-muted-foreground">
-              {album.Publico ? <Globe aria-hidden="true" className="h-3.5 w-3.5" /> : <Lock aria-hidden="true" className="h-3.5 w-3.5" />}
-              {album.Publico ? 'Público' : 'Privado'}
+              <acesso.Icone aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+              {acesso.texto}
+            </span>
+          )}
+          {!showVisibility && album.PrivadoRosto && (
+            <span className="flex items-center gap-1.5 text-muted-foreground">
+              <ScanFace aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+              Fotos com selfie
             </span>
           )}
         </div>

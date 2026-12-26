@@ -74,8 +74,10 @@ export default function AlbumEdit() {
                 descricao: album.Descricao?.Valid ? album.Descricao.String : '',
                 data_evento: album.DataEvento.slice(0, 10),
                 lote: album.Lote,
+                publico: album.Publico,
                 busca_facial: album.BuscaFacial,
                 privado_rosto: album.PrivadoRosto,
+                exige_convite: album.ExigeConvite,
                 valor_album: album.ValorAlbum.replace('.', ','),
                 valor_unitario_fotografia: album.ValorUnitarioFotografia.replace('.', ','),
                 vida_util_dias: album.ExpiraEm?.Valid

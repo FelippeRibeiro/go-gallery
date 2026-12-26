@@ -24,18 +24,13 @@ func ServeAlbumWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "não autenticado", http.StatusUnauthorized)
 		return
 	}
-	usuario, escopo, err := middleware.ValidarSessao(r.Context(), c.Value)
+	usuario, err := middleware.ValidarSessao(r.Context(), c.Value)
 	if errors.Is(err, middleware.ErrSessaoInvalida) {
 		http.Error(w, "sessão inválida ou expirada", http.StatusUnauthorized)
 		return
 	}
 	if err != nil {
 		http.Error(w, "serviço indisponível", http.StatusServiceUnavailable)
-		return
-	}
-	// Sessão limitada a um pedido (compra sem conta) não entra em sala de álbum.
-	if escopo != 0 {
-		http.Error(w, "acesso negado", http.StatusForbidden)
 		return
 	}
 
@@ -54,6 +49,13 @@ func ServeAlbumWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if papel == papelVisitante && !album.Publico {
+		http.Error(w, "acesso negado", http.StatusForbidden)
+		return
+	}
+
+	// Os eventos trazem a prévia de toda foto nova: em álbum liberado por rosto, o
+	// cliente receberia fotos em que não aparece.
+	if bloqueadoPorRosto(album, papel) {
 		http.Error(w, "acesso negado", http.StatusForbidden)
 		return
 	}

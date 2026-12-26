@@ -22,7 +22,8 @@ const albumAcessivel = `(a.publico OR a.id_fotografo = $1
 // albumBuscavel é o alcance da busca por rosto: além dos álbuns que o usuário já
 // pode abrir, inclui os álbuns liberados por rosto — neles o próprio match é a
 // prova de acesso, então qualquer pessoa pode encontrar as fotos em que aparece.
-const albumBuscavel = `(` + albumAcessivel + ` OR a.privado_rosto)`
+// Os que também exigem convite ficam só para os convidados.
+const albumBuscavel = `(` + albumAcessivel + ` OR (a.privado_rosto AND NOT a.exige_convite))`
 
 const fotoPendente = `(i.id_fotografia IS NULL OR (i.indexada_em IS NULL AND i.tentativas < 5))`
 

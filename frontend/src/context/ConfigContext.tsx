@@ -34,6 +34,24 @@ function aplicarTema(c: ConfigPublica) {
   document.title = c.nome
 }
 
+// Usa o logotipo enviado no painel como ícone da aba/app; sem logo, mantém o
+// favicon padrão do site.
+function aplicarIcone(c: ConfigPublica) {
+  let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
+  if (!link) {
+    link = document.createElement('link')
+    link.rel = 'icon'
+    document.head.append(link)
+  }
+  if (c.logo_url) {
+    link.href = c.logo_url
+    link.removeAttribute('type') // o logo é PNG; deixa o navegador detectar
+  } else {
+    link.href = '/favicon.svg'
+    link.type = 'image/svg+xml'
+  }
+}
+
 const ConfigContext = createContext<{ config: ConfigPublica; aplicar: (c: ConfigPublica) => void } | null>(null)
 
 export function ConfigProvider({ children }: { children: ReactNode }) {
@@ -45,6 +63,8 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!inicial) api.get<ConfigPublica>('/config').then((r) => aplicar(r.data)).catch(() => { /* fica o padrão */ })
   }, [])
+  // Aplica o ícone da aba a partir do logo, na carga e sempre que ele mudar.
+  useEffect(() => { aplicarIcone(config) }, [config.logo_url])
   return <ConfigContext.Provider value={{ config, aplicar }}>{children}</ConfigContext.Provider>
 }
 

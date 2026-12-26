@@ -52,7 +52,7 @@ func emTransacao(ctx context.Context, fn func(tx *sql.Tx) error) error {
 const colunasUsuario = `id, nome, email, senha_hash, ativo, criado_em, tipo, foto_perfil, bio`
 
 const colunasAlbum = `id, titulo, descricao, data_evento, criado_em, ativo, id_fotografo, lote,
-	valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em`
+	valor_album, valor_unitario_fotografia, publico, capa_url, busca_facial, privado_rosto, expira_em, aviso_expira_em, exige_convite`
 
 type leitor interface{ Scan(dest ...any) error }
 
@@ -63,7 +63,7 @@ func lerUsuario(l leitor) (u Usuario, err error) {
 
 func lerAlbum(l leitor) (a Albun, err error) {
 	err = l.Scan(&a.ID, &a.Titulo, &a.Descricao, &a.DataEvento, &a.CriadoEm, &a.Ativo, &a.IDFotografo, &a.Lote,
-		&a.ValorAlbum, &a.ValorUnitarioFotografia, &a.Publico, &a.CapaUrl, &a.BuscaFacial, &a.PrivadoRosto, &a.ExpiraEm, &a.AvisoExpiraEm)
+		&a.ValorAlbum, &a.ValorUnitarioFotografia, &a.Publico, &a.CapaUrl, &a.BuscaFacial, &a.PrivadoRosto, &a.ExpiraEm, &a.AvisoExpiraEm, &a.ExigeConvite)
 	return a, err
 }
 
@@ -221,10 +221,12 @@ type EdicaoAlbum struct {
 	Descricao               *string
 	DataEvento              *time.Time
 	Lote                    *bool
+	Publico                 *bool
 	ValorAlbum              *string
 	ValorUnitarioFotografia *string
 	BuscaFacial             *bool
 	PrivadoRosto            *bool
+	ExigeConvite            *bool
 	// ExpiraEm: nil não altera; {Valid:false} remove a expiração; {Valid:true} define.
 	ExpiraEm *sql.NullTime
 }
@@ -269,12 +271,24 @@ func (q *Queries) EditarAlbum(ctx context.Context, id int64, e EdicaoAlbum) (alb
 			atual.BuscaFacial = *e.BuscaFacial
 		}
 		if e.PrivadoRosto != nil {
+			// Deixar de ser por rosto mostraria as fotos a todos num álbum que está
+			// no site: sem uma escolha explícita, ele sai do site.
+			if atual.PrivadoRosto && !*e.PrivadoRosto {
+				atual.Publico = false
+			}
 			atual.PrivadoRosto = *e.PrivadoRosto
+		}
+		if e.ExigeConvite != nil {
+			atual.ExigeConvite = *e.ExigeConvite
+		}
+		if e.Publico != nil {
+			atual.Publico = *e.Publico
 		}
 		// Um álbum liberado por rosto depende da busca por rosto para destravar.
 		if atual.PrivadoRosto {
 			atual.BuscaFacial = true
 		}
+		atual.ExigeConvite = atual.ExigeConvite && atual.PrivadoRosto && !atual.Publico
 		if e.ExpiraEm != nil {
 			atual.ExpiraEm = *e.ExpiraEm
 			// Mudou a vida útil: zera o aviso para a nova data valer.
@@ -282,8 +296,8 @@ func (q *Queries) EditarAlbum(ctx context.Context, id int64, e EdicaoAlbum) (alb
 		}
 		album, err = lerAlbum(tx.QueryRowContext(ctx, `UPDATE albuns SET titulo = $2, descricao = $3, data_evento = $4,
 			lote = $5, valor_album = $6, valor_unitario_fotografia = $7, busca_facial = $8, privado_rosto = $9,
-			expira_em = $10, aviso_expira_em = $11 WHERE id = $1 RETURNING `+colunasAlbum,
-			id, atual.Titulo, atual.Descricao, atual.DataEvento, atual.Lote, atual.ValorAlbum, atual.ValorUnitarioFotografia, atual.BuscaFacial, atual.PrivadoRosto, atual.ExpiraEm, atual.AvisoExpiraEm))
+			expira_em = $10, aviso_expira_em = $11, publico = $12, exige_convite = $13 WHERE id = $1 RETURNING `+colunasAlbum,
+			id, atual.Titulo, atual.Descricao, atual.DataEvento, atual.Lote, atual.ValorAlbum, atual.ValorUnitarioFotografia, atual.BuscaFacial, atual.PrivadoRosto, atual.ExpiraEm, atual.AvisoExpiraEm, atual.Publico, atual.ExigeConvite))
 		if err != nil {
 			return err
 		}

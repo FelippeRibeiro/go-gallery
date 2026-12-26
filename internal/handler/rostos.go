@@ -173,6 +173,17 @@ func UnlockAlbumFaces(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "este álbum não é liberado por rosto")
 		return
 	}
+	if exigeVinculo(album) {
+		papel, err := papelNoAlbum(ctx, album, userID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "erro ao verificar acesso")
+			return
+		}
+		if papel == papelVisitante {
+			writeError(w, http.StatusNotFound, "álbum não encontrado")
+			return
+		}
+	}
 
 	chaveLimite := "ip:" + middleware.IP(r)
 	if logado {

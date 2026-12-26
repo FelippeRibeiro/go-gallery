@@ -24,11 +24,9 @@ func New() http.Handler {
 	mux.HandleFunc("POST /api/auth/forgot-password", handler.ForgotPassword)
 	mux.HandleFunc("POST /api/auth/reset-password", handler.ResetPassword)
 	mux.HandleFunc("POST /api/auth/logout", handler.Logout)
-	mux.HandleFunc("POST /api/auth/order-access", handler.OrderAccess)
-	mux.HandleFunc("POST /api/auth/order-lookup", handler.OrderLookup)
 
 	// Usuário autenticado (decodificado do cookie JWT)
-	mux.HandleFunc("GET /api/me", middleware.AuthPedido(handler.Me))
+	mux.HandleFunc("GET /api/me", middleware.RequireAuth(handler.Me))
 
 	// Álbuns públicos — sem autenticação
 	mux.HandleFunc("GET /api/public/albums", handler.ListPublicAlbums)
@@ -73,14 +71,14 @@ func New() http.Handler {
 	mux.HandleFunc("DELETE /api/albums/{id}/clients/{clientId}", middleware.RequireAuth(handler.RemoveClient))
 
 	// Pedidos
-	mux.HandleFunc("POST /api/albums/{id}/orders", middleware.OptionalAuth(handler.CreateOrder))
-	mux.HandleFunc("GET /api/orders", middleware.AuthPedido(handler.ListMyOrders))
-	mux.HandleFunc("GET /api/orders/{id}", middleware.AuthPedido(handler.GetOrder))
-	mux.HandleFunc("POST /api/orders/{id}/checkout", middleware.AuthPedido(handler.CreateCheckout))
-	mux.HandleFunc("POST /api/orders/{id}/pix", middleware.AuthPedido(handler.CreatePix))
-	mux.HandleFunc("GET /api/orders/{id}/downloads", middleware.AuthPedido(handler.GetDownloadLinks))
-	mux.HandleFunc("GET /api/orders/{id}/download", middleware.AuthPedido(handler.DownloadOrderZip))
-	mux.HandleFunc("GET /api/orders/{id}/download/{fotoId}", middleware.AuthPedido(handler.DownloadOrderPhoto))
+	mux.HandleFunc("POST /api/albums/{id}/orders", middleware.RequireAuth(handler.CreateOrder))
+	mux.HandleFunc("GET /api/orders", middleware.RequireAuth(handler.ListMyOrders))
+	mux.HandleFunc("GET /api/orders/{id}", middleware.RequireAuth(handler.GetOrder))
+	mux.HandleFunc("POST /api/orders/{id}/checkout", middleware.RequireAuth(handler.CreateCheckout))
+	mux.HandleFunc("POST /api/orders/{id}/pix", middleware.RequireAuth(handler.CreatePix))
+	mux.HandleFunc("GET /api/orders/{id}/downloads", middleware.RequireAuth(handler.GetDownloadLinks))
+	mux.HandleFunc("GET /api/orders/{id}/download", middleware.RequireAuth(handler.DownloadOrderZip))
+	mux.HandleFunc("GET /api/orders/{id}/download/{fotoId}", middleware.RequireAuth(handler.DownloadOrderPhoto))
 
 	// Vendas — visão do fotógrafo sobre os pedidos dos seus álbuns
 	mux.HandleFunc("GET /api/sales", middleware.RequireAuth(handler.ListSales))

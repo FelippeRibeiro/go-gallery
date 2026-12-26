@@ -39,10 +39,3 @@ INNER JOIN albuns a ON a.id_fotografo = u.id AND a.publico = TRUE AND a.ativo = 
 WHERE u.tipo = 'fotografo' AND u.ativo = TRUE
 GROUP BY u.id, u.nome, u.foto_perfil, u.bio
 ORDER BY total_albuns DESC;
-
--- name: PromoverContaSombra :one
--- Transforma uma conta-sombra (senha_hash NULL) em conta normal ao se cadastrar
--- com o mesmo e-mail, preservando os pedidos já feitos como visitante.
-UPDATE usuarios SET nome = $2, senha_hash = $3
-WHERE id = $1 AND senha_hash IS NULL
-RETURNING *;

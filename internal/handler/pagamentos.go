@@ -254,10 +254,6 @@ func avisarPagamento(ctx context.Context, pedido *db.Pedido) {
 		return
 	}
 	downloadURL := fmt.Sprintf("%s/orders/%d", appBaseURL(), pedido.ID)
-	// Compra sem conta: o link mágico abre a sessão, pois não há senha para logar.
-	if pedido.AcessoToken.Valid && !usuario.SenhaHash.Valid {
-		downloadURL = email.LinkAcessoPedido(pedido.AcessoToken.String)
-	}
 	go func() {
 		if err := email.EnviarConfirmacaoPedido(usuario.Email, album.Titulo, downloadURL); err != nil {
 			fmt.Printf("[WARN] falha ao enviar email de pagamento: %v\n", err)
@@ -547,7 +543,8 @@ func bloqueioDoPedido(ctx context.Context, pedido *db.Pedido) (*bloqueio, error)
 	if !album.Ativo {
 		return &bloqueio{http.StatusConflict, "este álbum não está mais disponível, e o pedido não pode ser pago"}, nil
 	}
-	if !album.Publico {
+	// O reconhecimento, se o álbum pede, foi conferido foto a foto ao criar o pedido.
+	if exigeVinculo(album) {
 		temAcesso, err := queries.VerificarAcessoClienteAlbum(ctx, pedido.IDCliente, pedido.IDAlbum)
 		if err != nil {
 			return nil, err

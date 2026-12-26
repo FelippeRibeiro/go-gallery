@@ -501,6 +501,16 @@ func TestEditarAlbum(t *testing.T) {
 		t.Fatalf("preço da foto existente: %s, %v", preco, err)
 	}
 
+	// A visibilidade só muda quando é enviada.
+	for _, c := range []struct {
+		corpo   map[string]any
+		publico bool
+	}{{map[string]any{"publico": true}, true}, {map[string]any{"titulo": "Outro"}, true}, {map[string]any{"publico": false}, false}} {
+		if res := f.esperar(200, "PATCH", rota, c.corpo); res["Publico"] != c.publico {
+			t.Fatalf("visibilidade após %v: %v", c.corpo, res["Publico"])
+		}
+	}
+
 	f.esperar(200, "PATCH", rota, map[string]any{"lote": true})
 	f.esperar(200, "PATCH", rota, map[string]any{"lote": false})
 	pedido := inserirPedido(t, cliente.id, album, foto)

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Camera, Loader2, ScanFace, SearchX, Upload } from 'lucide-react'
 import { searchFaces, type AlbumEncontrado, type ResultadoRosto } from '@/api/faces'
+import { buscaRostoGuardada, guardarBuscaRosto } from '@/lib/faceSession'
 import { albumPrice } from '@/components/AlbumCard'
 import CameraCapture from '@/components/CameraCapture'
 import PublicOrAppLayout from '@/components/PublicOrAppLayout'
@@ -14,15 +15,11 @@ import { useAuth } from '@/context/AuthContext'
 import { formatEventDate } from '@/lib/dates'
 import { apiError } from '@/lib/format'
 
-// O resultado e a foto de referência sobrevivem à ida até um álbum e à volta.
-// Ficam só na memória da aba e valem apenas para a conta que fez a busca.
-let ultimo: { usuario: number; resultado: ResultadoRosto; arquivo: File } | null = null
-
-function linkDoAlbum({ album, fotos }: AlbumEncontrado) {
-  if (album.Lote) return `/albums/${album.ID}`
-  // Leva as fotos já marcadas; as duvidosas só entram se não houver outras.
+// Fotos que chegam já marcadas no álbum; as duvidosas só entram se não houver outras.
+function fotosMarcadas({ album, fotos }: AlbumEncontrado) {
+  if (album.Lote) return []
   const certas = fotos.filter((f) => f.provavel)
-  return `/albums/${album.ID}?selecionar=${(certas.length ? certas : fotos).map((f) => f.id).join(',')}`
+  return (certas.length ? certas : fotos).map((f) => f.id)
 }
 
 export default function FindMe() {
@@ -30,7 +27,7 @@ export default function FindMe() {
   // Visitante sem conta usa a chave 0. Ao voltar de um álbum, restaura a busca e
   // a foto de referência de quem a fez.
   const conta = user?.id ?? 0
-  const guardado = ultimo && ultimo.usuario === conta ? ultimo : null
+  const guardado = buscaRostoGuardada(conta)
   const [arquivo, setArquivo] = useState<File | null>(guardado?.arquivo ?? null)
   const [previa, setPrevia] = useState('')
   const [autorizo, setAutorizo] = useState(!!guardado)
@@ -56,7 +53,7 @@ export default function FindMe() {
     setBuscando(true)
     try {
       const r = await searchFaces(arquivo)
-      ultimo = { usuario: conta, resultado: r, arquivo }
+      guardarBuscaRosto({ usuario: conta, resultado: r, arquivo })
       setResultado(r)
     } catch (err) {
       setErro(apiError(err, 'Não foi possível fazer a busca. Tente de novo em instantes.'))
@@ -73,66 +70,69 @@ export default function FindMe() {
       <div className="mx-auto max-w-6xl space-y-10">
         <PageHeader
           title="Buscar por rosto"
-          description="Envie uma foto sua e veja em quais fotos você aparece, nos álbuns públicos e nos que você tem acesso."
+          description={total > 0 ? undefined : 'Envie uma foto sua e veja em quais fotos você aparece, nos álbuns públicos e nos que você tem acesso.'}
         />
 
-        <form onSubmit={buscar} className="flex max-w-2xl flex-col gap-5 rounded-lg border bg-card p-5 sm:flex-row">
-          <input
-            ref={inputRef}
-            type="file"
-            accept="image/jpeg,image/png,image/webp"
-            className="hidden"
-            onChange={(e) => {
-              const f = e.target.files?.[0]
-              if (f) { setArquivo(f); setErro('') }
-              e.target.value = ''
-            }}
-          />
-          <button
-            type="button"
-            onClick={() => inputRef.current?.click()}
-            aria-label={arquivo ? 'Trocar a foto' : 'Escolher uma foto sua'}
-            className="flex h-40 w-40 shrink-0 flex-col items-center justify-center gap-2 self-center overflow-hidden rounded-lg border border-dashed text-sm text-muted-foreground transition-colors hover:border-primary hover:text-foreground"
-          >
-            {previa
-              ? <img src={previa} alt="Foto escolhida para a busca" className="h-full w-full object-cover" />
-              : <><ScanFace aria-hidden="true" strokeWidth={1.5} className="h-8 w-8" />Escolher foto</>}
-          </button>
-          <div className="flex min-w-0 flex-1 flex-col gap-4">
-            <p className="text-sm text-muted-foreground">
-              Use uma foto de frente, com boa luz e em que só você apareça.
-            </p>
-            <label className="flex cursor-pointer items-start gap-3 text-sm">
-              <input
-                type="checkbox"
-                checked={autorizo}
-                onChange={(e) => setAutorizo(e.target.checked)}
-                className="mt-0.5 h-4 w-4 shrink-0 accent-primary"
-              />
-              <span>
-                Esta foto é minha e autorizo comparar o meu rosto com as fotos do site.
-                <span className="mt-1 block text-xs text-muted-foreground">
-                  A comparação é feita no nosso servidor. A sua foto não é guardada.
+        {/* Com fotos encontradas, o formulário sai da tela; sem nenhuma, fica para tentar de novo. */}
+        {total === 0 && (
+          <form onSubmit={buscar} className="flex max-w-2xl flex-col gap-5 rounded-lg border bg-card p-5 sm:flex-row">
+            <input
+              ref={inputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0]
+                if (f) { setArquivo(f); setErro('') }
+                e.target.value = ''
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => inputRef.current?.click()}
+              aria-label={arquivo ? 'Trocar a foto' : 'Escolher uma foto sua'}
+              className="flex h-40 w-40 shrink-0 flex-col items-center justify-center gap-2 self-center overflow-hidden rounded-lg border border-dashed text-sm text-muted-foreground transition-colors hover:border-primary hover:text-foreground"
+            >
+              {previa
+                ? <img src={previa} alt="Foto escolhida para a busca" className="h-full w-full object-cover" />
+                : <><ScanFace aria-hidden="true" strokeWidth={1.5} className="h-8 w-8" />Escolher foto</>}
+            </button>
+            <div className="flex min-w-0 flex-1 flex-col gap-4">
+              <p className="text-sm text-muted-foreground">
+                Use uma foto de frente, com boa luz e em que só você apareça.
+              </p>
+              <label className="flex cursor-pointer items-start gap-3 text-sm">
+                <input
+                  type="checkbox"
+                  checked={autorizo}
+                  onChange={(e) => setAutorizo(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-primary"
+                />
+                <span>
+                  Esta foto é minha e autorizo comparar o meu rosto com as fotos do site.
+                  <span className="mt-1 block text-xs text-muted-foreground">
+                    A comparação é feita no nosso servidor. A sua foto não é guardada.
+                  </span>
                 </span>
-              </span>
-            </label>
-            <div className="flex flex-wrap gap-2">
-              <Button type="submit" disabled={!arquivo || !autorizo || buscando}>
-                {buscando ? <Loader2 className="animate-spin" /> : <ScanFace />}
-                {buscando ? 'Buscando…' : 'Buscar minhas fotos'}
-              </Button>
-              <Button type="button" variant="outline" disabled={buscando} onClick={() => setCamera(true)}>
-                <Camera /> Usar câmera
-              </Button>
-              {arquivo && (
-                <Button type="button" variant="outline" disabled={buscando} onClick={() => inputRef.current?.click()}>
-                  <Upload /> Enviar outra
+              </label>
+              <div className="flex flex-wrap gap-2">
+                <Button type="submit" disabled={!arquivo || !autorizo || buscando}>
+                  {buscando ? <Loader2 className="animate-spin" /> : <ScanFace />}
+                  {buscando ? 'Buscando…' : 'Buscar minhas fotos'}
                 </Button>
-              )}
+                <Button type="button" variant="outline" disabled={buscando} onClick={() => setCamera(true)}>
+                  <Camera /> Usar câmera
+                </Button>
+                {arquivo && (
+                  <Button type="button" variant="outline" disabled={buscando} onClick={() => inputRef.current?.click()}>
+                    <Upload /> Enviar outra
+                  </Button>
+                )}
+              </div>
+              {erro && <p role="alert" className="text-sm text-destructive">{erro}</p>}
             </div>
-            {erro && <p role="alert" className="text-sm text-destructive">{erro}</p>}
-          </div>
-        </form>
+          </form>
+        )}
 
         <div aria-live="polite" className="space-y-10">
           {resultado && resultado.pendentes > 0 && (
@@ -150,10 +150,15 @@ export default function FindMe() {
             />
           )}
           {resultado && total > 0 && (
-            <h2 className="font-display text-2xl">
-              {total === 1 ? '1 foto encontrada' : `${total} fotos encontradas`}
-              {resultado.albuns.length > 1 && ` em ${resultado.albuns.length} álbuns`}
-            </h2>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="font-display text-2xl">
+                {total === 1 ? '1 foto encontrada' : `${total} fotos encontradas`}
+                {resultado.albuns.length > 1 && ` em ${resultado.albuns.length} álbuns`}
+              </h2>
+              <Button type="button" variant="outline" size="sm" onClick={() => setResultado(null)}>
+                <ScanFace /> Nova busca
+              </Button>
+            </div>
           )}
           {resultado?.albuns.map((grupo) => (
             <section key={grupo.album.ID} aria-label={grupo.album.Titulo} className="space-y-4">
@@ -165,7 +170,7 @@ export default function FindMe() {
                   </p>
                 </div>
                 <Button variant="outline" asChild className="shrink-0 self-start sm:self-auto">
-                  <Link to={linkDoAlbum(grupo)}>{grupo.album.Lote ? 'Abrir álbum' : 'Escolher no álbum'}</Link>
+                  <Link to={`/albums/${grupo.album.ID}`} state={{ selecionar: fotosMarcadas(grupo) }}>{grupo.album.Lote ? 'Abrir álbum' : 'Escolher no álbum'}</Link>
                 </Button>
               </div>
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
